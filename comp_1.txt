@@ -120,3 +120,94 @@ else:
     print(f"ingilizce açığı olan hafta-grup: {len(_it_acik)} | takas önerisi: {int((ingilizce_takas_df.get('sira', pd.Series(dtype=int)) > 0).sum())}")
     if not ingilizce_takas_df.empty:
         print(ingilizce_takas_df.to_string(index=False))
+
+
+
+
+
+
+
+# %% [HÜCRE 7] - İZİN GÜNLERİNİ BİRLEŞTİR
+# Tek kaynak: tip_map
+# tip: "izin" | "off_t" | "off_t2"
+
+import datetime as dt
+import pandas as pd
+
+tip_map = {}
+
+if df_off is not None:
+    _off_tipli = "izin_tipi" in df_off.columns
+    for _, row in df_off.iterrows():
+        code = str(row["agent_user_code"]).strip()
+        tipi = row["izin_tipi"] if _off_tipli else "izin"
+        tipi = str(tipi).strip().lower()
+        for c in gun_cols:
+            if int(row[c]) != 1:
+                continue
+            try:
+                d = dt.date(int(AY_YIL), int(AY_AY), int(c.split("_")[1]))
+            except ValueError:
+                continue
+            tip_map.setdefault(code, {})[d] = tipi
+
+if df_izin is not None:
+    for _, row in df_izin.iterrows():
+        code = str(row["agent_user_code"]).strip()
+        d = pd.to_datetime(row["tarih"]).date()
+        tip_map.setdefault(code, {})[d] = row["izin_tipi"]
+
+HAFTAICI_IZIN_FLG = {
+    "pazartesi_izinli_flg": 0,
+    "sali_izinli_flg": 1,
+    "carsamba_izinli_flg": 2,
+    "persembe_izinli_flg": 3,
+    "cuma_izinli_flg": 4,
+}
+
+gunluk_izin = {wd: {d for d in GUN_SET if d.weekday() == wd} for wd in set(HAFTAICI_IZIN_FLG.values())}
+
+def _b(row, col):
+    return pd.to_numeric(row.get(col, 0), errors="coerce") == 1
+
+_TATIL = {dt.date.fromisoformat(t) for t in RESMI_TATIL_GUNLERI}
+# 2026-12-02: hafta içine arife denk gelen hafta da tatil haftası -> süt izinli o hafta süt izni gününü kullanmaz
+_TATIL |= {dt.date.fromisoformat(t) for t in ARIFE_GUNLERI}
+tatil_haftalari = {d.isocalendar()[:2] for d in _TATIL if d.weekday() < 5}
+
+for _, row in df_tam.iterrows():
+    code = str(row["agent_user_code"]).strip()
+    sut = _b(row, "sut_izni_flg")
+    for flg, wd in HAFTAICI_IZIN_FLG.items():
+        if not _b(row, flg):
+            continue
+        gunler = gunluk_izin[wd]
+        if sut:
+            gunler = {d for d in gunler if d.isocalendar()[:2] not in tatil_haftalari}
+        for d in gunler:
+            tip_map.setdefault(code, {})[d] = "izin"
+
+for _, row in df_tam.iterrows():
+    code = str(row["agent_user_code"]).strip()
+    if _b(row, "idari_izinli_flg") or _b(row, "dogum_izni_flg"):
+        for d in GUN_SET:
+            tip_map.setdefault(code, {})[d] = "izin"
+
+tip_istatistik = {}
+for code, tarihler in tip_map.items():
+    for tarih, tip in tarihler.items():
+        tip = str(tip).strip().lower()
+        tip_istatistik[tip] = tip_istatistik.get(tip, 0) + 1
+
+print("Toplam dağılım:")
+for tip, sayi in sorted(tip_istatistik.items()):
+    print(f"  {tip}: {sayi}")
+
+izin_gun_sayisi = {}
+for code, tarihler in tip_map.items():
+    izin_gun_sayisi[code] = len([t for t, tip in tarihler.items() if str(tip).strip().lower() == "izin"])
+
+df_tam["izin_gun_sayisi"] = df_tam["agent_user_code"].astype(str).str.strip().map(lambda c: izin_gun_sayisi.get(str(c).strip(), 0))
+
+tam_ay = sum(1 for gun_sayi in izin_gun_sayisi.values() if gun_sayi >= len(GUN_SET))
+print(f"Tüm-ay izinli agent: {tam_ay}")

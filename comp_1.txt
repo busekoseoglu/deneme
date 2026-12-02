@@ -1,2 +1,122 @@
-# 2026-12-02: hafta içine arife denk gelen hafta da tatil haftası -> süt izinli o hafta süt izni gününü kullanmaz
-_TATIL |= {dt.date.fromisoformat(t) for t in ARIFE_GUNLERI}
+# %% [RAPOR] - İNGİLİZCE: EKİP TAKAS ÖNERİLERİ (MANUEL DÜZENLEME)
+# 2026-12-02 KİTLE + GOLD (aynı hücre). Modele DOKUNMAZ; [KONTROL] - İNGİLİZCE hücresinden sonra çalışır.
+# İngilizceci ekibinden ayrılmaz (iş birimi). Hafta içi sabah 08 / akşam hedefi tutmayan haftada açık ancak iki ekibin
+# o haftaki vardiyasını DEĞİŞTİREREK kapanır: A (çalışan ingilizcecisi var, hedef grubun dışında) <-> B (hedef grupta).
+# Her öneri: kapanan açık (net ingilizceci), çalışan farkı, akşama geçen ekipte akşama giremeyecek üye (sabahçı /
+# hamile / süt -> muaf kalır), 11 saat çakışması (haftanın önceki / sonraki günüyle), akşama geçen ekibin ay içi akşam
+# haftası. Sıra: çakışma -> muaf -> tavan -> çalışan farkı. Elle düzeltme sonrası kural kontrolü ayrıca yapılmalı.
+ingilizce_takas_df = pd.DataFrame()
+_it_e = globals().get("ingilizce_grup_df")
+if not isinstance(_it_e, pd.DataFrame) or _it_e.empty or "team_week_base" not in globals():
+    print("ingilizce_grup_df / team_week_base yok -> takas önerisi atlandı.")
+else:
+    def _it_dk(t):
+        t = str(t).strip()[:5]
+        return 1440 if t == "24:00" else int(t[:2]) * 60 + int(t[3:5])
+    _it_gc = {str(b).strip()[:5] for b in INGILIZCE_GECE_BAS}
+    _it_ar = {"sabah": tuple(map(_it_dk, INGILIZCE_SABAH_ARALIK)), "aksam": tuple(map(_it_dk, INGILIZCE_AKSAM_ARALIK))}
+    _it_grp = lambda b: "gece" if str(b).strip()[:5] in _it_gc else next(
+        (g for g, (s, e) in _it_ar.items() if s <= _it_dk(b) < e), "diger")
+    _it_ing = {str(a).strip() for a in globals().get("ingilizce_agents", set())}
+    _it_kis = set()                                                   # akşama giremez (sabahçı / hamile / süt)
+    for _c in ("sabah_calisir_flg", "hamile_flg", "sut_izni_flg"):
+        if _c in df_tam.columns:
+            _it_kis |= set(df_tam.loc[pd.to_numeric(df_tam[_c], errors="coerce").fillna(0).astype(int) == 1,
+                                      "agent_user_code"].astype(str).str.strip())
+    _it_lok = dict(zip(df_tam["agent_user_code"].astype(str).str.strip(),
+                       df_tam["lokasyon"] if "lokasyon" in df_tam.columns else [""] * len(df_tam)))
+    _it_uye = {}
+    for a in AGENTS:
+        _it_uye.setdefault(agent_team.get(str(a).strip()), []).append(str(a).strip())
+    _it_tat = set(globals().get("ozel_tatil_plan_gunleri", set()))
+    _it_hi = {wk: [d for d in sorted(week_days[wk], key=pd.to_datetime)
+                   if pd.to_datetime(d).weekday() < 5 and d not in _it_tat] for wk in WEEKS}
+    _it_base = {}                                                     # (takım, hafta) -> base vardiya
+    for (t, wk, v), _var in team_week_base.items():
+        try:
+            if solver.Value(_var) == 1:
+                _it_base[(t, wk)] = v
+        except Exception:
+            pass
+    _it_st = lambda wk, v: next((saat[(d, v)] for d in _it_hi.get(wk, []) if (d, v) in saat), None)
+    def _it_calisan(t, wk):
+        _g = _it_hi.get(wk, [])
+        return round(sum(cozum_calisma.get((a, d), 0) for a in _it_uye.get(t, []) for d in _g) / max(1, len(_g)), 1)
+    def _it_ing_say(t, wk):                                           # o hafta gece dışında çalışan, muaf olmayan ingilizceci
+        return sum(1 for a in _it_uye.get(t, []) if a in _it_ing and a not in _it_kis and any(
+            cozum_calisma.get((a, d), 0) == 1 and (d, cozum_atama.get((a, d))) in saat
+            and _it_grp(saat[(d, cozum_atama.get((a, d)))][0]) != "gece" for d in _it_hi.get(wk, [])))
+    def _it_vardiya_dt(d, st):                                        # (başlangıç, bitiş) datetime
+        _b = pd.to_datetime(d) + pd.Timedelta(minutes=_it_dk(st[0]))
+        _e = pd.to_datetime(d) + pd.Timedelta(minutes=_it_dk(st[1]))
+        return _b, (_e + pd.Timedelta(days=1) if _e <= _b else _e)
+    def _it_gercek(a, d):                                             # plandaki ya da önceki aydaki vardiya
+        if (a, d) in cozum_calisma and cozum_calisma.get((a, d), 0) == 1:
+            return saat.get((d, cozum_atama.get((a, d))))
+        return globals().get("gecmis_calisma", {}).get(a, {}).get(pd.to_datetime(d).date())
+    def _it_cakisma(t, wk, st_yeni):                                  # yeni vardiyayla 11 saati bozan üye
+        _g = _it_hi.get(wk, [])
+        if not _g or not st_yeni:
+            return 0
+        _ilk, _son = _g[0], _g[-1]
+        _once = (pd.to_datetime(_ilk) - pd.Timedelta(days=1)).strftime("%Y-%m-%d")
+        _sonra = (pd.to_datetime(_son) + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
+        n = 0
+        for a in _it_uye.get(t, []):
+            _o, _s = _it_gercek(a, _once), _it_gercek(a, _sonra)
+            if _o and cozum_calisma.get((a, _ilk), 0) == 1 and (
+                    _it_vardiya_dt(_ilk, st_yeni)[0] - _it_vardiya_dt(_once, _o)[1]).total_seconds() < MIN_REST_HOURS * 3600:
+                n += 1
+            elif _s and cozum_calisma.get((a, _son), 0) == 1 and (
+                    _it_vardiya_dt(_sonra, _s)[0] - _it_vardiya_dt(_son, st_yeni)[1]).total_seconds() < MIN_REST_HOURS * 3600:
+                n += 1
+        return n
+    _it_aksam_hf = {}                                                 # takım -> ay içi akşam base haftası
+    for (t, wk), v in _it_base.items():
+        _s = _it_st(wk, v)
+        if _s and _it_grp(_s[0]) == "aksam":
+            _it_aksam_hf[t] = _it_aksam_hf.get(t, 0) + 1
+
+    _it_acik = {}                                                     # (hafta, hedef) -> eksik gün
+    for _, r in _it_e.iterrows():
+        if pd.to_datetime(r["tarih"]).weekday() >= 5:
+            continue
+        for _g, _h in (("sabah_08", "sabah_08_hedef"), ("aksam", "aksam_hedef")):
+            if r[_g] < r[_h]:
+                _k = (day_week[r["tarih"]], _g)
+                _it_acik[_k] = _it_acik.get(_k, 0) + 1
+    _rows = []
+    for (wk, _g), _gun in sorted(_it_acik.items()):
+        _hg = "sabah" if _g == "sabah_08" else "aksam"
+        _tk = {t: (v, _it_st(wk, v)) for (t, w), v in _it_base.items() if w == wk and _it_st(wk, v)}
+        _ica = [t for t, (v, s) in _tk.items() if _it_grp(s[0]) not in (_hg, "gece") and _it_ing_say(t, wk) > 0]
+        _hdf = [t for t, (v, s) in _tk.items() if _it_grp(s[0]) == _hg]
+        _ad = []
+        for A in _ica:
+            for B in _hdf:
+                _net = _it_ing_say(A, wk) - _it_ing_say(B, wk)
+                if _net < 1:
+                    continue
+                _ak = A if _hg == "aksam" else B                     # akşama geçen ekip
+                _ad.append({
+                    "hafta": wk, "acik": "akşam" if _g == "aksam" else "sabah 08", "acik_gun": _gun,
+                    "A_takim": A, "A_lokasyon": _it_lok.get(_it_uye[A][0], ""),
+                    "A_simdi": f"{str(_tk[A][1][0])[:5]}-{str(_tk[A][1][1])[:5]}", "A_ingilizceci": _it_ing_say(A, wk),
+                    "B_takim": B, "B_lokasyon": _it_lok.get(_it_uye[B][0], ""),
+                    "B_simdi": f"{str(_tk[B][1][0])[:5]}-{str(_tk[B][1][1])[:5]}", "B_ingilizceci": _it_ing_say(B, wk),
+                    "net_ingilizceci": _net, "A_calisan": _it_calisan(A, wk), "B_calisan": _it_calisan(B, wk),
+                    "muaf_kalacak": sum(1 for a in _it_uye.get(_ak, []) if a in _it_kis) if _hg in ("aksam", "sabah") else 0,
+                    "dinlenme_cakisma": _it_cakisma(A, wk, _tk[B][1]) + _it_cakisma(B, wk, _tk[A][1]),
+                    "aksam_hafta_sonra": _it_aksam_hf.get(_ak, 0) + 1,
+                })
+        _ad.sort(key=lambda r: (r["dinlenme_cakisma"], r["muaf_kalacak"],
+                                r["aksam_hafta_sonra"] > TAKIM_VARDIYA_DENGE_MAX_HAFTA, abs(r["A_calisan"] - r["B_calisan"])))
+        for _i, r in enumerate(_ad[:5], 1):
+            _rows.append({**r, "sira": _i, "calisan_farki": round(r["A_calisan"] - r["B_calisan"], 1)})
+        if not _ad:
+            _rows.append({"hafta": wk, "acik": "akşam" if _g == "aksam" else "sabah 08", "acik_gun": _gun, "sira": 0,
+                          "A_takim": "UYGUN TAKAS YOK (çalışan ingilizcecisi olan ekip yok / hepsi hedef grupta)"})
+    ingilizce_takas_df = pd.DataFrame(_rows)
+    print(f"ingilizce açığı olan hafta-grup: {len(_it_acik)} | takas önerisi: {int((ingilizce_takas_df.get('sira', pd.Series(dtype=int)) > 0).sum())}")
+    if not ingilizce_takas_df.empty:
+        print(ingilizce_takas_df.to_string(index=False))

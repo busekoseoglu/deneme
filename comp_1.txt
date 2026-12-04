@@ -478,3 +478,258 @@ if globals().get("mk_hafta_sonu_agents"):
            sum(int(solver.Value(v)) for v in mk_yan_yana_off.values()), tur="SOFT")
     kaydet("Mesaiye kalamaz: haftalık kotadan sapan gün",
            sum(solver.Value(p) + solver.Value(e) for p, e in mk_haftalik_sapma.values()), tur="SOFT")
+
+
+
+
+
+
+# %% [HÜCRE] - OBJECTIVE
+# 2026-08-05: off_t talepleri SOFT. Karşılanmayan her off_t günü
+# OFF_TALEP_KARSILANMAMA_W ile cezalandırılır ([KISIT] - OFF_T SOFT hücresi).
+# izin ve off_t2 HARD kaldığı için objective'de karşılıkları yoktur.
+
+objective_terms = []
+
+# 2026-09-29: hafta sonu coverage cezasi CARPAN ile ucuzlatilir. Gerekcesi CONFIG'de.
+# Katsayilar tamsayi olmali (CP-SAT), int() ile yuvarlaniyor.
+if "HAFTA_SONU_COVERAGE_CARPANI" not in globals():
+    raise SystemExit("CONFIG'de tanımlı olmalı: HAFTA_SONU_COVERAGE_CARPANI")
+_hs_under_w = int(round(UNDER_BUFFER_W * HAFTA_SONU_COVERAGE_CARPANI))
+_hs_missing_w = int(round(MISSING_TO_REQUIRED_W * HAFTA_SONU_COVERAGE_CARPANI))
+print(f"coverage ağırlığı -> hafta içi {UNDER_BUFFER_W}/{MISSING_TO_REQUIRED_W} | "
+      f"hafta sonu {_hs_under_w}/{_hs_missing_w} (çarpan {HAFTA_SONU_COVERAGE_CARPANI})")
+
+for ds in PLAN_GUNLER:
+    _hafta_sonu_mu = pd.to_datetime(ds).weekday() >= 5
+    # 2026-11-10: surplus katmanında buffer gerçek ihtiyaçtan -> hafta sonu ucuzlatılmaz
+    _u_w = _hs_under_w if _hafta_sonu_mu and not ENABLE_SURPLUS_KATMANI else UNDER_BUFFER_W
+    _m_w = _hs_missing_w if _hafta_sonu_mu else MISSING_TO_REQUIRED_W
+    _kg_c = globals().get("kritik_gun_carpan", {}).get(ds, 1.0)   # 2026-10-21 kritik gün
+    _u_w, _m_w = int(round(_u_w * _kg_c)), int(round(_m_w * _kg_c))
+    for v in gun_vardiyalari.get(ds, []):
+        objective_terms.append(_u_w * under_buffer[(ds, v)])
+        objective_terms.append(_m_w * missing_to_required[(ds, v)])
+        if (ds, v) in globals().get("mip_eksik", {}):   # 2026-11-10: gerçek ihtiyaç altı
+            objective_terms.append(int(round(MIP_EKSIK_W * _kg_c)) * mip_eksik[(ds, v)])
+
+        if gece_aksam_vardiyasi_mi[(ds, v)]:
+            excess_weight = EXCESS_GECE_AKSAM_W
+        elif mola_destek_vardiyasi_mi[(ds, v)]:
+            excess_weight = EXCESS_MOLA_DESTEK_W
+        else:
+            excess_weight = EXCESS_NORMAL_W
+
+        objective_terms.append(excess_weight * excess_to_required[(ds, v)])
+        objective_terms.append(OVER_BUFFER_W * over_buffer[(ds, v)])
+
+# İkinci mesai ekstra cezası
+for a in AGENTS:
+    objective_terms.append(IKINCI_MESAI_W * ikinci_mesai_aylik[a])
+
+# Hafta sonu çalışma adil dağıtım cezası
+for a in hafta_sonu_calisma_sayisi.keys():
+    objective_terms.append(HAFTA_SONU_FAZLA_CALISMA_W * fazla_hafta_sonu_calisma[a])
+
+# 2026-09-28: hafta sonu cezası 2. kademe (dışbükey). Değişken yoksa eski davranış.
+if "fazla_hafta_sonu_kademe1" in globals() and fazla_hafta_sonu_kademe1:
+    for _a_hk, _var_hk in fazla_hafta_sonu_kademe1.items():
+        objective_terms.append(HAFTA_SONU_KADEME1_W * _var_hk)
+    print("hafta sonu 1. kademe terimi:", len(fazla_hafta_sonu_kademe1),
+          "| eşik:", HAFTA_SONU_KADEME1_GUN, "| W:", HAFTA_SONU_KADEME1_W)
+
+# Arife / resmi tatil mesai ve ihlal cezaları
+if "arife_mesai" in globals() and ARIFE_MESAI_W != 0:
+    for (a, ds, v), var in arife_mesai.items():
+        objective_terms.append(ARIFE_MESAI_W * var)
+
+if "resmi_tatil_mesai" in globals() and RESMI_TATIL_MESAI_W != 0:
+    for (a, ds, v), var in resmi_tatil_mesai.items():
+        objective_terms.append(RESMI_TATIL_MESAI_W * var)
+
+if "resmi_tatil_kisitli_ihlal" in globals():
+    for (a, ds, v), var in resmi_tatil_kisitli_ihlal.items():
+        objective_terms.append(RESMI_TATIL_KISITLI_IHLAL_W * var)
+
+print("ARIFE_MESAI_W:", ARIFE_MESAI_W)
+print("RESMI_TATIL_MESAI_W:", RESMI_TATIL_MESAI_W)
+print("RESMI_TATIL_KISITLI_IHLAL_W:", RESMI_TATIL_KISITLI_IHLAL_W)
+
+# Haftalık hedef sapma cezası - ÖLÜ BLOK (2026-08-10 tespit)
+# weekly_under / weekly_over değişkenlerini üreten hiçbir hücre YOK, hiçbir
+# sürümde de olmamış. Bu iki if hiçbir zaman True olmuyor, WEEKLY_UNDER_W ve
+# WEEKLY_OVER_W objective'e hiç girmiyor. Ağırlıkları değiştirmek bir şey
+# değiştirmez. Aynı işi [KISIT] - HAFTALIK OFF TAVANI yapıyor.
+if "weekly_under" in globals():
+    for (a, wk), var in weekly_under.items():
+        objective_terms.append(WEEKLY_UNDER_W * var)
+if "weekly_over" in globals():
+    for (a, wk), var in weekly_over.items():
+        objective_terms.append(WEEKLY_OVER_W * var)
+
+print("WEEKLY UNDER W:", WEEKLY_UNDER_W)
+print("WEEKLY OVER W:", WEEKLY_OVER_W)
+
+# Günlük fazla atama yığılma cezası
+if "daily_excess_over" in globals():
+    for ds, var in daily_excess_over.items():
+        objective_terms.append(DAILY_EXCESS_OVER_W * var)
+print("DAILY EXCESS SOFT LIMIT:", DAILY_EXCESS_SOFT_LIMIT)
+print("DAILY_EXCESS_OVER_W:", DAILY_EXCESS_OVER_W)
+
+# Partial end week tamamen OFF kalma cezası
+if "partial_end_week_all_off" in globals():
+    for key, var in partial_end_week_all_off.items():
+        objective_terms.append(PARTIAL_END_WEEK_ALL_OFF_W * var)
+print("PARTIAL END WEEK ALL OFF W:", PARTIAL_END_WEEK_ALL_OFF_W)
+
+# off_t soft ceza - değişkenler varsa
+if "off_t_ihlal" in globals():
+    # 2026-09-18: ağırlık agent bazlı (off önceliği). Sözlük yoksa eski davranış.
+    _off_w = globals().get("off_t_agent_ceza_w", {})
+    for (a, ds), var in off_t_ihlal.items():
+        objective_terms.append(_off_w.get(a, OFF_TALEP_KARSILANMAMA_W) * var)
+    print("off_t soft ceza terimi:", len(off_t_ihlal))
+else:
+    print("off_t_ihlal yok -> off_t cezası objective'e girmedi")
+print("OFF_TALEP_KARSILANMAMA_W:", OFF_TALEP_KARSILANMAMA_W)
+
+# haftalık off tavanı aşımı - sadece SOFT modda değişken üretilir
+if "model_off_tavan_asim" in globals() and model_off_tavan_asim:
+    for (a, wk), var in model_off_tavan_asim.items():
+        objective_terms.append(MODEL_OFF_TAVAN_ASIM_W * var)
+    print("haftalık off tavanı soft ceza terimi:", len(model_off_tavan_asim))
+
+# ===== 2026-08-12 EKLENEN - TAKIM VARDIYA GECMIS DENGESI =====
+# Değişkenler [KISIT] - TAKIM VARDİYA GEÇMİŞ DENGESİ (SOFT) hücresinde üretilir.
+# ENABLE_TAKIM_VARDIYA_DENGE = False iken sözlükler BOŞ kalır, buraya hiçbir
+# terim girmez - bu blok o durumda sessizce atlanır.
+if "takim_vardiya_denge_sapma" in globals() and takim_vardiya_denge_sapma:
+    for (_t, _b), (_arti, _eksi) in takim_vardiya_denge_sapma.items():
+        objective_terms.append(TAKIM_VARDIYA_DENGE_W * _arti)
+        objective_terms.append(TAKIM_VARDIYA_DENGE_W * _eksi)
+    print("takım vardiya denge sapma terimi:", 2 * len(takim_vardiya_denge_sapma))
+    print("TAKIM_VARDIYA_DENGE_W:", TAKIM_VARDIYA_DENGE_W)
+
+if "takim_vardiya_denge_asim" in globals() and takim_vardiya_denge_asim:
+    for (_t, _b), _var in takim_vardiya_denge_asim.items():
+        objective_terms.append(TAKIM_VARDIYA_DENGE_MAX_HAFTA_ASIM_W * _var)
+    print("takım vardiya aylık tavan aşımı terimi:", len(takim_vardiya_denge_asim))
+    print("TAKIM_VARDIYA_DENGE_MAX_HAFTA:", TAKIM_VARDIYA_DENGE_MAX_HAFTA,
+          "| aşım W:", TAKIM_VARDIYA_DENGE_MAX_HAFTA_ASIM_W)
+# =============================================================
+
+# ===== 2026-08-28 EKLENEN - AY GECISI SAPMA CEZALARI =====
+# Ay geçişi kuralları SOFT: sapma cezalandırılır ama yasaklanmaz.
+# Ağırlıklar coverage'ın ALTINDA -> model önce talebi karşılar, sonra sürekliliği.
+if "sarkan_base_sapma" in globals() and sarkan_base_sapma:
+    for _t, _var in sarkan_base_sapma.items():
+        objective_terms.append(SARKAN_BASE_SAPMA_W * _var)
+    print("ay geçişi - takım süreklilik sapma terimi:", len(sarkan_base_sapma))
+
+if "sarkan_agent_sapma" in globals() and sarkan_agent_sapma:
+    for _a, _var in sarkan_agent_sapma.items():
+        objective_terms.append(SARKAN_KISI_SAPMA_W * _var)
+    print("ay geçişi - muaf agent süreklilik sapma terimi:", len(sarkan_agent_sapma))
+
+if "sarkan_kisi_sapma" in globals() and sarkan_kisi_sapma:
+    for _a, _var in sarkan_kisi_sapma.items():
+        objective_terms.append(SARKAN_KISI_SAPMA_W * _var)
+    print("ay geçişi - kişi bazlı devir sapma terimi:", len(sarkan_kisi_sapma))
+    print("SARKAN_BASE_SAPMA_W:", SARKAN_BASE_SAPMA_W,
+          "| SARKAN_KISI_SAPMA_W:", SARKAN_KISI_SAPMA_W)
+# =========================================================
+
+# ===== 2026-09-04 EKLENEN - GUNDUZ VARDIYA ROTASYONU =====
+# Değişkenler [KISIT] - GÜNDÜZ VARDİYA ROTASYONU (SOFT) hücresinde üretilir.
+# ENABLE_GUNDUZ_ROTASYON = False iken sözlük BOŞ kalır, buraya terim girmez.
+if "gunduz_rotasyon_asim" in globals() and gunduz_rotasyon_asim:
+    for (_t, _sa), _var in gunduz_rotasyon_asim.items():
+        objective_terms.append(GUNDUZ_ROTASYON_W * _var)
+    print("gündüz rotasyon aşım terimi:", len(gunduz_rotasyon_asim))
+    print("GUNDUZ_ROTASYON_W:", GUNDUZ_ROTASYON_W,
+          "| tavan:", GUNDUZ_AYNI_VARDIYA_MAX_HAFTA, "hafta")
+# =========================================================
+
+# ===== 2026-10-14 EKLENEN - MESAIYE KALAMAZ HAFTA SONU / KRITIK GUN =====
+# Terimler kendi [KISIT] hücrelerinde hazırlanır; hücre çalışmadıysa buraya girmez.
+_gh_muaf = globals().get("gece_haftasi_mk_pazar_muaf", {})   # 2026-12-04: gece haftası Pazar off'u muaf
+for (_a, _ds) in globals().get("mk_hs_off_gunleri", []):
+    objective_terms.append(MK_HAFTA_SONU_OFF_W * (1 - work[(_a, _ds)] - _gh_muaf.get((_a, _ds), 0)))
+for _var in globals().get("mk_yan_yana_off", {}).values():
+    objective_terms.append(MK_YAN_YANA_OFF_W * _var)
+for _p, _e in globals().get("mk_haftalik_sapma", {}).values():
+    objective_terms.append(MK_HAFTALIK_DENGE_W * (_p + _e))
+for _w, _a, _ds in globals().get("kritik_gun_off", []):
+    objective_terms.append(_w * (1 - work[(_a, _ds)]))
+for _var in globals().get("hs_tam_calisma", {}).values():
+    objective_terms.append(HS_EN_AZ_1_OFF_W * _var)
+for _w, _var in globals().get("gece_kisi_ceza", []):      # 2026-10-16 gece nöbeti
+    objective_terms.append(_w * _var)
+for _var in globals().get("ekip_off_asim", {}).values():  # 2026-10-27 ekip günlük off tavanı
+    objective_terms.append(EKIP_GUNLUK_OFF_ASIM_W * _var)
+for _var in globals().get("ekip_off_asim2", {}).values():  # 2026-11-10 kademeli: 2.+ kişi W2'ye tamamlanır
+    objective_terms.append((EKIP_GUNLUK_OFF_ASIM_W2 - EKIP_GUNLUK_OFF_ASIM_W) * _var)
+print("mesaiye kalamaz terimi -> hafta sonu:", len(globals().get("mk_hs_off_gunleri", [])),
+      "| yan yana:", len(globals().get("mk_yan_yana_off", {})),
+      "| haftalık:", len(globals().get("mk_haftalik_sapma", {})),
+      "| kritik gün:", len(globals().get("kritik_gun_off", [])))
+# ========================================================================
+
+# ===== 2026-10-19 EKLENEN - TAKIM BUTUNLUGU YUMUSAK (KURUMSAL) =====
+for _e in globals().get("takim_ayrilma_ceza", []):
+    objective_terms.append(TAKIM_AYRILMA_W * _e)
+print("takım ayrılma terimi:", len(globals().get("takim_ayrilma_ceza", [])))
+# ===================================================================
+
+# ===== 2026-10-20 EKLENEN - BOS KOVA CEZASI (hafta sonu çarpanı YOK) =====
+for _var in globals().get("bos_kova", {}).values():
+    objective_terms.append(BOS_KOVA_W * _var)
+# ==========================================================================
+
+# ===== 2026-10-19 EKLENEN - PROVIZYON (KURUMSAL) =====
+for _var in globals().get("prov_gun_muaf", {}).values():
+    objective_terms.append(PROVIZYON_GUN_MUAF_W * _var)
+for _var in globals().get("prov_cift_kacis", {}).values():
+    objective_terms.append(PROVIZYON_CIFT_GUN_W * _var)
+for (_ds, _sl), _var in globals().get("prov_hi_eksik", {}).items():   # 2026-11-12 hafta içi
+    objective_terms.append((PROVIZYON_HI_FEDA_BOS_W if _sl in PROVIZYON_HI_FEDA else PROVIZYON_HI_BOS_W) * _var)
+for _var in globals().get("prov_hi_fazla", {}).values():
+    objective_terms.append(PROVIZYON_HI_FAZLA_W * _var)
+for _var in globals().get("prov_norm_fazla", {}).values():   # 2026-11-12 provizyon NORM dengesi
+    objective_terms.append(PROVIZYON_NORM_FAZLA_W * _var)
+# =====================================================
+
+# ===== 2026-12-02 EKLENEN - INGILIZCE (KITLE + GOLD + KURUMSAL; kapalıyken sözlükler boş) =====
+for (_ds, _g), _var in globals().get("ing_hedef_eksik", {}).items():   # 2026-11-17 grup hedefleri
+    objective_terms.append(INGILIZCE_HEDEF_EKSIK_W * _var)
+for _var in globals().get("ing_gece_eksik", {}).values():
+    objective_terms.append(INGILIZCE_GECE_EKSIK_W * _var)
+for _var in globals().get("ing_gece_fazla", {}).values():
+    objective_terms.append(INGILIZCE_GECE_FAZLA_W * _var)
+for _w, _var in globals().get("ing_gece_kisi_ceza", []):
+    objective_terms.append(_w * _var)
+for _var in globals().get("ing_gece_ardisik", []):
+    objective_terms.append(INGILIZCE_GECE_ARDISIK_W * _var)
+for _var in globals().get("ing_grup_disi", {}).values():
+    objective_terms.append(INGILIZCE_GRUP_DISI_W * _var)
+for _var in globals().get("ing_takim_disi", {}).values():
+    objective_terms.append(INGILIZCE_TAKIM_DISI_W * _var)
+# ======================================================
+
+# ===== 2026-12-04 EKLENEN - GECE HAFTASI PZT-CMT, PAZAR OFF =====
+for _var in globals().get("gece_haftasi_ceza", []):
+    objective_terms.append(GECE_HAFTASI_W * _var)
+# =================================================================
+
+model.Minimize(sum(objective_terms))
+
+print("Objective term sayısı:", len(objective_terms))
+print("UNDER_BUFFER_W:", UNDER_BUFFER_W)
+print("MISSING_TO_REQUIRED_W:", MISSING_TO_REQUIRED_W)
+print("OVERTIME_W:", OVERTIME_W)
+print("EXCESS_GECE_AKSAM_W:", EXCESS_GECE_AKSAM_W)
+print("EXCESS_NORMAL_W:", EXCESS_NORMAL_W)
+print("EXCESS_MOLA_DESTEK_W:", EXCESS_MOLA_DESTEK_W)
+print("OVER_BUFFER_W:", OVER_BUFFER_W)
+

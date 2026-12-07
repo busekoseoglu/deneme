@@ -1,24 +1,2 @@
-# %% [KONTROL] gold 00:00 neden 1'den fazla?
-import inspect, weekly_pipeline_unified_v3 as _wp
-print("1) CONFIG'te kural      :", CONFIG.get('vardiya_sabit_kisi'))
-print("2) pipeline'da K2C kodu :", 'K2C' in inspect.getsource(_wp.solve_week))
-print("3) pickle               :", CACHE_FILE)
-_dv = (globals().get('DEVRIK') or {}).get('gold')
-_dvg = set(_dv['gunler']) if _dv else set()
-print("4) devrik gold günleri  :", sorted(_dvg) or 'yok')
-_ilk = next(r['gold']['mip_info']['shift_coverage'] for r in results.values() if r and r.get('gold'))
-print("5) gold gece başlangıç  :", sorted({c['start'] for c in _ilk.values() if c['start'][:2] in ('00', '24')}))
-
-_gece = lambda c: int(c['start'][:2]) % 24 == 0 and c['start'][3:5] == '00'
-print(f"\n{'tarih':<11}{'gün':<5}{'MIP':>5}{'son':>5}{'devrik':>8}   Erlang 00:00 → 07:30 (yarım saat)")
-for ds in sorted(results):
-    r = (results[ds] or {}).get('gold')
-    if not r:
-        continue
-    mi = r['mip_info']; sc = mi['shift_coverage']
-    son = sum(k for s, k in mi['assignments'].items() if _gece(sc[s]))
-    s1 = (mi.get('mip_info_stage1') or {}).get('assignments', mi['assignments'])
-    mip = sum(k for s, k in s1.items() if _gece(sc[s]))
-    e = mi['erlang_by_slot']
-    print(f"{ds:<11}{DAY_NAMES[pd.to_datetime(ds).weekday()]:<5}{mip:>5}{son:>5}{'evet' if ds in _dvg else '':>8}   "
-          + ' '.join(f"{e.get(f'{h:02d}:{m}', 0)}" for h in range(8) for m in ('00', '30')))
+for _h in range(8):
+    CONFIG['queue_configs']['gold']['hafta_ici']['erlang']['shrinkage'][_h] = 0.0   # deneme: gold gece mola payı 0

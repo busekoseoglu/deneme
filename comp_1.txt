@@ -1,21 +1,3 @@
-for _h in range(8):
-    CONFIG['queue_configs']['gold']['hafta_ici']['erlang']['shrinkage'][_h] = 0.0   # deneme: gold gece mola payı 0
-
-
-
-
-
-# %% [KONTROL] 00:00 = 1 olsaydı günlük eksik oranı (RR dengesi eşiği %1 / %2)
-_gece = lambda c: int(c['start'][:2]) % 24 == 0 and c['start'][3:5] == '00'
-print(f"{'tarih':<11}{'gün':<5}{'00:00':>6}{'ihtiyaç':>9}{'eksik':>7}{'oran':>7}{'1 kişide eksik':>16}{'oran':>7}")
-for ds in sorted(results):
-    r = (results[ds] or {}).get('gold')
-    if not r:
-        continue
-    mi = r['mip_info']; sc = mi['shift_coverage']; e = mi['erlang_by_slot']; fi = mi['fiili_by_slot']
-    k = sum(v for s, v in mi['assignments'].items() if _gece(sc[s]))
-    gece_sl = {t for s in mi['assignments'] if _gece(sc[s]) for t in sc[s]['slots']}
-    E = sum(v for v in e.values() if v > 0)
-    eks = sum(max(0, v - fi.get(t, 0)) for t, v in e.items())
-    eks1 = sum(max(0, v - (fi.get(t, 0) - (k - 1 if t in gece_sl else 0))) for t, v in e.items())
-    print(f"{ds:<11}{DAY_NAMES[pd.to_datetime(ds).weekday()]:<5}{k:>6}{E:>9}{eks:>7}{eks/E:>7.1%}{eks1:>16}{eks1/E:>7.1%}")
+for _gt in ('hafta_ici', 'cumartesi', 'pazar'):
+    for _h in range(7):
+        CONFIG['queue_configs']['gold'][_gt]['erlang']['shrinkage'][_h] = 0.0   # deneme: gold gece (00:00-06:59) mola payı 0

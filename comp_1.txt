@@ -1,3 +1,12 @@
+
+# ===== 2026-12-07 EKLENEN - EKIP BLOK DONUSUMU (YATIRIM) =====
+for _var in globals().get("ekip_blok_ceza", []):
+    objective_terms.append(EKIP_BLOK_SAPMA_W * _var)
+# ==============================================================
+
+
+
+
 # ===== 2026-12-07 EKLENEN - EKIP BLOK DONUSUMU (YATIRIM, SOFT) =====
     # Is birimi: ekip EKIP_BLOK_HAFTA hafta sabah bandinda, sonra o kadar hafta gec bantta (2-2-2).
     # Onceki ayin son haftasi gecmis tablodan okunur. Ceza: bantta fazla uzun / iki yani degisen kisa blok.

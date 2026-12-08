@@ -1,212 +1,183 @@
 # =============================================================================
-# VARDİYA VE TAKVİM YARDIMCILARI
+# VERİ HAZIRLAMA — tahmin ve AHT
 # =============================================================================
-# Model-1'in vardiya ve gün hesapları:
-#   · yarım saatlik dilimler (slot), gün adları
-#   · bir vardiyanın hangi slotları kapsadığı (gece yarısını aşan kısım dahil)
-#   · vardiyanın hangi günlerde açılabildiği
-#   · ayın kaçıncı haftası, o günün kadrosu, outsource sınırları
-#   · başlangıç saatine göre maliyet çarpanı
-# Bu dosya modeli kurmaz; haftalik model (weekly_pipeline_unified_v3_11.py) bunları kullanır.
-#
-# VARDİYANIN KAPSADIĞI SLOTLAR (create_shift_coverage üç liste üretir):
-#   slots      → vardiyanın başladığı GÜNE düşen slotlar
-#   slots_d1   → gece yarısını aşıp ERTESİ güne düşen slotlar
-#   slots_full → ikisi birlikte
-#   Örnek 19:00-03:00: slots = 19:00 … 23:30, slots_d1 = 00:00 … 02:30
+#   · load_aht_from_df          : AHT tablosu → {kuyruk: alt kuyruk AHT'leri}
+#   · prepare_forecast_calls_30 : 15 dakikalık tahmin tablosu → yarım saatlik çağrı tablosu
+#   · calculate_weighted_aht    : bir yarım saatin alt kuyruk ağırlıklı AHT'si
 # =============================================================================
 
-import pandas as pd              # tablo (DataFrame) ve tarih işlemleri
+import logging                   # mesajları log'a yazmak için (print yerine)
+import pandas as pd              # tablo (DataFrame) işlemleri
+
+log = logging.getLogger(__name__)
 
 
-# Günün 48 yarım saatlik dilimi: ['00:00', '00:30', '01:00', ..., '23:30']
-#   h → saat (0..23), m → dakika ('00' ya da '30')
-SLOTS_30 = [f"{h:02d}:{m}" for h in range(24) for m in ['00', '30']]
-# Haftanın günleri, vardiya tablosundaki 'available_days' kolonunun kısaltmalarıyla
-TUM_GUN = ('Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun')
-# Gün adları, ekrana basılan özetler ve gün kuralları için (weekday(): Pzt=0 … Pzr=6)
-GUN_TR = ['Pzt', 'Sal', 'Çar', 'Per', 'Cum', 'Cmt', 'Pzr']
+def load_aht_from_df(df_aht, config):
+    """AHT tablosunu (df_aht) modelin kullandığı sözlük biçimine çevirir.
 
-
-def bas_saati_normalize(x):
-    """Saati HH:MM biçimine getirir, 24'ü 0 yapar:  '24:00' → '00:00',  '7:30' değil '07:30' beklenir."""
-    return f"{int(str(x)[:2]) % 24:02d}:{str(x)[3:5]}"
-
-def is_slot_in_shift(slot, start, end):
-    """Bu yarım saat (slot) bu vardiyanın içinde mi?  True / False
-
-    Saatler metin olarak karşılaştırılır ('09:00' < '17:00' doğru çalışır,
-    çünkü hepsi aynı HH:MM biçiminde).
-      Normal vardiya (09:00-18:00): başlangıç ≤ slot < bitiş
-      Gece yarısını aşan (19:00-03:00): slot ≥ 19:00 YA DA slot < 03:00
+    df_aht kolonları: saat · sub_queue · line_based_main_group · weighted_avg_aht
+    Dönüş: {kuyruk: {'queues': [alt kuyruklar], 'aht': {alt kuyruk: {saat: saniye}}}}
+    Örnek: {'gold': {'queues': ['g1', 'g2'], 'aht': {'g1': {0: 190, 1: 185, ..., 'default': 182}}}}
     """
-    if start <= end:
-        return start <= slot < end
-    else:
-        return slot >= start or slot < end
+    required_cols = ['saat', 'sub_queue', 'line_based_main_group', 'weighted_avg_aht']
+    missing = [c for c in required_cols if c not in df_aht.columns]   # c → kolon adı
+    if missing:
+        raise ValueError(f"df_aht'de eksik kolonlar: {missing}")
 
-def get_time_cost_multiplier(queue, company_type, start_hour, config,
-                             gun_tipi=None):
-    """Vardiyanın başlangıç saatine göre maliyet çarpanı (bulunamazsa 1.0).
+    # Kaynak tablodaki grup adı → modeldeki kuyruk adı.  Örn. 'gold_cagrilar' → 'gold'
+    #   qkey → kuyruk adı (config'teki anahtar), qcfg → o kuyruğun ayarları
+    main_queue_map = {
+        qcfg['actual_name']: qkey
+        for qkey, qcfg in config['queues'].items()
+    }
 
-    Config'teki time_cost_multipliers tablosundan okur:
-      {gün tipi: {kuyruk: {'inhouse'/'outsource': {başlangıç saati: çarpan}}}}
-    Örnek: hafta içi gold inhouse 07:00 → 15.0 → 07:00 vardiyası 15 kat pahalı;
-    model mecbur kalmadıkça 07:00'de inhouse vardiyası açmaz.
-    Tabloda gün tipi katmanı yoksa (eski biçim) tablo doğrudan kuyruk anahtarlarıyla okunur.
+    sub_queues_cfg = {}                                   # dönecek sonuç
+    for main_group, queue_key in main_queue_map.items():  # her kuyruk için
+        df_q = df_aht[df_aht['line_based_main_group'] == main_group]   # o kuyruğun satırları
+        if len(df_q) == 0:
+            log.warning(f"   ⚠ {main_group} için AHT verisi bulunamadı")
+            continue
+        sub_queues_cfg[queue_key] = {'queues': [], 'aht': {}}
+        for sq in sorted(df_q['sub_queue'].unique()):     # sq → alt kuyruk adı
+            sub_queues_cfg[queue_key]['queues'].append(sq)
+            df_sq = df_q[df_q['sub_queue'] == sq].copy()  # yalnız bu alt kuyruğun satırları
+            # {saat: AHT saniye}  örn. {0: 190, 1: 185, ...}
+            aht_dict = dict(zip(df_sq['saat'].astype(int),
+                                 df_sq['weighted_avg_aht'].astype(int)))
+            # Verisi olmayan saatte kullanılacak değer: alt kuyruğun ortalaması
+            aht_dict['default'] = int(df_sq['weighted_avg_aht'].mean())
+            sub_queues_cfg[queue_key]['aht'][sq] = aht_dict
+        log.info(f"   ✓ {queue_key}: {len(sub_queues_cfg[queue_key]['queues'])} alt kuyruk yüklendi "
+                 f"({', '.join(sub_queues_cfg[queue_key]['queues'])})")
+
+    return sub_queues_cfg
+
+def get_sub_queue_aht(queue, sub_queue, slot, config):
+    """Bir alt kuyruğun bu slotun saatindeki AHT'si (saniye).
+
+    Sıra: o saatin değeri → alt kuyruğun ortalaması ('default') → config'teki default_aht.
     """
-    tbl = config.get('time_cost_multipliers', {}) or {}
-    if 'hafta_ici' in tbl:                      # gün tipi katmanı var → o günün tablosunu seç
-        tbl = tbl.get(gun_tipi or config.get('_gun_tipi') or 'hafta_ici',
-                      tbl.get('hafta_ici', {})) or {}
-    # Kuyruğun tablosu; yoksa 'default' satırı
-    time_mults = tbl.get(queue, tbl.get('default', {})) or {}
-    return time_mults.get(company_type, {}).get(start_hour, 1.0)
+    sub_cfg = config['sub_queues'].get(queue, {})
+    aht_cfg = sub_cfg.get('aht', {}).get(sub_queue, {})   # {saat: saniye}
+    hour = int(slot.split(':')[0])              # '14:30' → 14
+    if hour in aht_cfg:
+        return aht_cfg[hour]
+    if 'default' in aht_cfg:
+        return aht_cfg['default']
+    return config.get('default_aht', 150)
 
-def _shift_available_on_day(shift_row_or_dict, day_label):
-    """Vardiya bu gün açılabilir mi? (vardiya tablosundaki 'available_days' kolonu)
+def calculate_weighted_aht(row, queue, slot, config):
+    """Kuyruğun bu yarım saatteki ortalama AHT'si: alt kuyrukların çağrı payına göre ağırlıklı.
 
-    day_label: 'Mon' … 'Sun'.  'available_days' boşsa vardiya her gün açılabilir.
-    'available_days' metin ('Mon,Tue,Sat'), liste ya da küme olabilir.
+    Örnek: A alt kuyruğu 70 çağrı × 200 sn, B 30 çağrı × 300 sn → (14000 + 9000) / 100 = 230 sn
+    row: çağrı tablosunun o yarım saatlik satırı (alt kuyruk çağrıları '<alt kuyruk>_calls' kolonlarında)
     """
-    if hasattr(shift_row_or_dict, 'get'):       # tablo satırı ya da sözlük
-        avail = shift_row_or_dict.get('available_days')
-    else:
-        avail = getattr(shift_row_or_dict, 'available_days', None)
-    if avail is None or (isinstance(avail, float) and pd.isna(avail)):   # boş → her gün
-        return True
-    if isinstance(avail, (list, tuple, set)):
-        return day_label in avail
-    if isinstance(avail, str):                  # 'Mon, Tue' → ['Mon', 'Tue']
-        return day_label in [x.strip() for x in avail.split(',')]
-    return True
+    # Config'te bu kuyruk için saatlik sabit AHT verilmişse o kullanılır (bugün boş)
+    overrides = config.get('aht_overrides', {}).get(queue, {})
+    if overrides:
+        hour = int(slot[:2])
+        if hour in overrides:
+            return overrides[hour]
 
-def _classify_shifts_by_days(df_shifts, day_labels):
-    """Her vardiyanın açılabildiği günler.  Dönüş: {vardiya anahtarı: {'Mon', 'Tue', ...}}
+    sub_cfg = config['sub_queues'].get(queue, {})
+    # Hesaba katılmayacak alt kuyruklar (config 'haric_alt_kuyruk'; bugün boş)
+    _haric = set((config.get('haric_alt_kuyruk') or {}).get(queue, []) or [])
+    sub_queues = [sq for sq in sub_cfg.get('queues', []) if sq not in _haric]
+    total_calls = 0                             # alt kuyrukların toplam çağrısı
+    weighted_sum = 0                            # Σ çağrı × AHT
+    for sq in sub_queues:                       # sq → alt kuyruk adı
+        col = f"{sq}_calls"
+        if col in row.index:
+            calls = row[col]
+            if pd.notna(calls) and calls > 0:
+                aht = get_sub_queue_aht(queue, sq, slot, config)
+                weighted_sum += calls * aht
+                total_calls += calls
 
-    Vardiya anahtarı = '<vardiya adı>_<şirket>'  (create_shift_coverage ile aynı).
+    if total_calls > 0:
+        return round(weighted_sum / total_calls, 1)
+    # Bu yarım saatte alt kuyruk çağrısı yoksa: alt kuyruk AHT'lerinin düz ortalaması
+    if sub_queues:
+        ahts = [get_sub_queue_aht(queue, sq, slot, config) for sq in sub_queues]
+        return round(sum(ahts) / len(ahts), 1)
+    return config.get('default_aht', 150)
+
+def prepare_forecast_calls_30(df_forecast, config):
+    """Tahmin tablosunu (15 dk, geniş) yarım saatlik çağrı tablosuna çevirir.
+
+    Çıktı kolonları: data_date (gün) · slot_30 ('09:30') · <kuyruk>_total · <alt kuyruk>_calls
+    Kolon adları config['forecast_cols']'tan okunur:
+      'datetime' → tarih-saat kolonu (örn. model_data_date)
+      'date'     → gün kolonu (örn. truncddate)
+      '<kuyruk>_total' → kuyruk toplam çağrı kolonu (örn. gold_nof_call)
+    Alt kuyruk kolonları otomatik bulunur: '<alt kuyruk>_NOF_CALL', '<alt kuyruk>_nof_call' ya da '<alt kuyruk>'.
     """
-    out = {}
-    for _, row in df_shifts.iterrows():         # row → vardiya tablosunun bir satırı
-        key = f"{row['shift']}_{row['company']}"
-        active_days = {d for d in day_labels if _shift_available_on_day(row, d)}   # d → gün kısaltması
-        out[key] = active_days
-    return out
+    fcols = config['forecast_cols']
+    df = df_forecast.copy()                     # orijinal tablo değişmesin
+    df[fcols['datetime']] = df[fcols['datetime']].astype(str).str.strip()
 
-def _date_to_day_label(date_str):
-    """'2026-02-09' → 'Mon'   (tarihin haftanın hangi günü olduğu)"""
-    d = pd.to_datetime(date_str)
-    return ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'][d.weekday()]   # weekday(): Pzt=0 … Pzr=6
+    def extract_time(val):
+        """'2026-11-12 00:15:00' → '00:15'  (boşluktan sonraki ilk 5 karakter)"""
+        val = str(val).strip()
+        return val.split(' ', 1)[1].strip()[:5] if ' ' in val else '00:00'
 
-def _week_of_month(date_str):
-    """Tarih ayın kaçıncı haftasında?  (1'den başlar)
+    df['_time_str'] = df[fcols['datetime']].apply(extract_time)
+    hour = df['_time_str'].str.split(':').str[0].astype(int)
+    minute = df['_time_str'].str.split(':').str[1].astype(int)
+    # 15 dakikalık satırı yarım saate indir: dakika 0 ya da 15 → '00', 30 ya da 45 → '30'
+    df['slot_30'] = (hour.astype(str).str.zfill(2) + ':' +
+                     ((minute // 30) * 30).astype(str).str.zfill(2))
+    df['data_date'] = pd.to_datetime(df[fcols['date']], dayfirst=True)   # dayfirst: '12.11.2026' gün.ay.yıl
 
-    Kural: ayın 1'i her zaman 1. hafta; her Pazartesi yeni hafta başlar; hafta
-    ay sınırını geçmez. Kadro ve outsource tablolarındaki 'hafta_N' bu numaradır.
+    # Her kuyruğun toplam çağrı kolonu.  qk → kuyruk adı, cn → tahmin tablosundaki kolon adı
+    queue_total_map = {qk: fcols.get(f"{qk}_total", f"{qk.upper()}_NOF_CALL")
+                       for qk in (config.get('queues') or {})}
+    agg_cols = {}                               # yarım saate toplanacak kolonlar → 'sum'
+    for qk, cn in queue_total_map.items():
+        if cn in df.columns:
+            agg_cols[cn] = 'sum'
 
-    Örnek Kasım 2026 (1 Kasım Pazar):
-      1 Kasım → 1 · 2-8 Kasım → 2 · 9-15 → 3 · 16-22 → 4 · 23-29 → 5 · 30 Kasım → 6
-    Formül: (ayın günü + ayın 1'inin hafta günü − 1) // 7 + 1   (hafta günü: Pzt=0 … Pzr=6)
-    """
-    d = pd.to_datetime(date_str)
-    first_day = d.replace(day=1)                # aynı ayın 1'i
-    first_weekday = first_day.weekday()         # ayın 1'i haftanın hangi günü (Pzt=0)
-    return ((d.day + first_weekday - 1) // 7) + 1   # // → tam sayı bölme
+    # Alt kuyruk kolonları: üç olası addan ilk bulunan
+    sub_queues_cfg = config.get('sub_queues', {})
+    for qk, sq_cfg in sub_queues_cfg.items():
+        for sq in sq_cfg.get('queues', []):
+            for cand in [f"{sq}_NOF_CALL", f"{sq}_nof_call", sq]:   # cand → aday kolon adı
+                if cand in df.columns:
+                    agg_cols[cand] = 'sum'
+                    break
 
-def create_shift_coverage(df_shifts, config):
-    """Vardiya listesi → her vardiyanın kapsadığı yarım saatler.
+    # Aynı gün + aynı yarım saatteki iki 15 dakikalık satırı topla
+    df_30 = df.groupby(['data_date', 'slot_30']).agg(agg_cols).reset_index()
 
-    Dönüş: {vardiya anahtarı: {'shift', 'company', 'start', 'end',
-                               'slots', 'slots_d1', 'slots_full'}}
-    Vardiya anahtarı = '<vardiya adı>_<şirket>', örn. 'V19_03_inhouse'.
-    """
-    scol = config['shift_columns']              # vardiya tablosundaki kolon adları
-    cov = {}                                    # dönecek sonuç ("coverage" = kapsama)
-    for _, row in df_shifts.iterrows():         # row → bir vardiya
-        shift = row[scol['shift']]              # vardiya adı
-        start = str(row[scol['start']])[:5]     # '19:00:00' gelirse '19:00'
-        end = str(row[scol['end']])[:5]
-        company = row[scol['company']]          # 'inhouse' / 'outsource'
-        key = f"{shift}_{company}"
-        # Vardiyanın kapsadığı bütün yarım saatler (iki güne yayılsa da)
-        slots_full = [s for s in SLOTS_30 if is_slot_in_shift(s, start, end)]   # s → slot
-        # Başlangıç saati, 24 → 0 çevrilerek ('24:00' → '00:00'). _bn = "başlangıç, normalize"
-        _bn = f"{int(start[:2]) % 24:02d}:{start[3:5]}"
-        # Başlangıçtan sonraki slotlar aynı güne, başlangıçtan önceki slotlar ertesi güne ait.
-        # 19:00-03:00 → slots: 19:00 … 23:30 · slots_d1: 00:00 … 02:30
-        # 00:00-08:00 gibi gece vardiyasında hiçbir slot 00:00'dan küçük olmadığı için slots_d1 boş kalır.
-        slots = [s for s in slots_full if s >= _bn]
-        slots_d1 = [s for s in slots_full if s < _bn]
-        cov[key] = {'shift': shift, 'company': company,
-                    'start': start, 'end': end, 'slots': slots,
-                    'slots_d1': slots_d1, 'slots_full': slots_full}
-    return cov
+    # Toplam kolonlarını '<kuyruk>_total' adına çevir (örn. gold_nof_call → gold_total)
+    _top_kol = {cn: f"{qk}_total" for qk, cn in queue_total_map.items() if cn in df_30.columns}
+    df_30 = df_30.rename(columns=_top_kol)
 
-def pt_vardiyalari(config):
-    """Config'teki part-time vardiyalarını (örn. '09:00-13:00') kapsama sözlüğüne çevirir.
+    # Alt kuyruk kolonlarını '<alt kuyruk>_calls' adına çevir
+    for qk, sq_cfg in sub_queues_cfg.items():
+        for sq in sq_cfg.get('queues', []):
+            for cand in [f"{sq}_NOF_CALL", f"{sq}_nof_call", sq]:
+                if cand in _top_kol:        # alt kuyruk aynı zamanda bir kuyruğun toplamıysa (örn. yatirim_nof_call)
+                    df_30[f"{sq}_calls"] = df_30[_top_kol[cand]]
+                    break
+                if cand in df_30.columns:
+                    df_30 = df_30.rename(columns={cand: f"{sq}_calls"})
+                    break
 
-    create_shift_coverage ile aynı biçim; şirket 'part_time'. Anahtar örn. 'pt_0900_1300'.
-    Part-time kapalıysa boş sözlük döner. Saatler her gün tipinde aynıdır.
-    """
-    pt = config.get('part_time', {}) or {}
-    if not pt.get('enabled', False):
-        return {}
-    out = {}
-    for s in pt.get('shifts', []):              # s → '09:00-13:00'
-        bas, bit = s.split('-')                 # bas → başlangıç, bit → bitiş
-        tum = [t for t in SLOTS_30 if is_slot_in_shift(t, bas, bit)]   # kapsadığı tüm slotlar
-        bn = f"{int(bas[:2]) % 24:02d}:{bas[3:5]}"                      # başlangıç (24 → 0)
-        key = f"pt_{bas.replace(':', '')}_{bit.replace(':', '')}"
-        out[key] = {
-            'shift': key, 'company': 'part_time', 'start': bas, 'end': bit,
-            'slots':    [t for t in tum if t >= bn],    # aynı güne düşen
-            'slots_d1': [t for t in tum if t <  bn],    # ertesi güne düşen
-            'slots_full': tum,
-        }
-    return out
+    # HARİÇ ALT KUYRUK (config 'haric_alt_kuyruk'; bugün boş): başka ekibin karşıladığı
+    # alt kuyruğun çağrısı kuyruğun toplamından düşülür. Kolonun kendisi silinmez.
+    for qk, sqs in (config.get('haric_alt_kuyruk') or {}).items():
+        tc = f"{qk}_total"                      # toplam kolonu
+        for sq in sqs or []:
+            sc = f"{sq}_calls"                  # düşülecek alt kuyruk kolonu
+            if sc not in df_30.columns:
+                _var = [c[:-6] for c in df_30.columns if c.endswith('_calls')]   # mevcut alt kuyruklar
+                raise KeyError(f"haric_alt_kuyruk: '{sq}' ({qk}) tahminde yok. "
+                               f"Mevcut alt kuyruklar: {_var}")
+            if tc in df_30.columns:
+                _once = float(df_30[tc].sum())  # düşmeden önceki toplam (log için)
+                df_30[tc] = (df_30[tc].astype(float) - df_30[sc].astype(float).fillna(0)).clip(lower=0)
+                log.info(f"  HARİÇ ALT KUYRUK: {qk} − {sq}: {_once:,.0f} → "
+                         f"{float(df_30[tc].sum()):,.0f} çağrı")
 
-def _resolve_kadro(kadro_value, date_str=None):
-    """Bir günün kadro değeri (config kadro tablosundan).  Sıra: tarih > hafta_N > default
-
-    kadro_value tek sayı olabilir (her gün aynı) ya da sözlük:
-      'YYYY-MM-DD' → o güne özel değer (en öncelikli)
-      'hafta_N'    → ayın N. haftası (_week_of_month ile)
-      'default'    → diğerleri
-
-    Örnek: d = {'2026-02-09': 500, 'hafta_3': 410, 'default': 380}
-      2026-02-09 → 500 (tarih)   ·   2026-02-10 → 410 (hafta_3)   ·   2026-02-16 → 380 (hafta_4 yok → default)
-    Haftanın günü (Pzt, Sal …) katmanı bilerek yok: hafta içi inhouse 5 gün aynı
-    çalıştığı için gün gün farklı kadro anlamsız olurdu.
-    """
-    if isinstance(kadro_value, (int, float)):
-        return int(kadro_value)
-    if isinstance(kadro_value, dict):
-        # 1) Belirli tarih
-        if date_str and date_str in kadro_value:
-            return int(kadro_value[date_str])
-        # 2) Ayın N. haftası
-        if date_str:
-            week_key = f"hafta_{_week_of_month(date_str)}"
-            if week_key in kadro_value:
-                return int(kadro_value[week_key])
-        # 3) Varsayılan
-        return int(kadro_value.get('default', 0))
-    return 0
-
-def outsource_kadro(config, queue, dates):
-    """Haftanın outsource sınırları: (günlük kişi, haftalık kişi-gün).
-
-    kişi     = kadro['outsource_kisi'][kuyruk]['hafta_N']   → bir günde en fazla bu kadar outsource
-    kişi-gün = kişi × haftadaki gün × (1 − off oranı)        → haftada en fazla bu kadar kişi-gün
-    Örnek: 340 kişi, 7 gün, %20 off → 340 × 7 × 0,8 = 1904 kişi-gün
-    Kuyrukta outsource yoksa ya da o hafta için değer yoksa (None, None).
-    """
-    kc = config.get('kadro', {}) or {}
-    tbl = (kc.get('outsource_kisi') or {}).get(queue)
-    if not tbl or not dates:
-        return None, None
-    kisi = tbl.get(f"hafta_{_week_of_month(dates[0])}", tbl.get('default'))   # haftanın ilk gününün hafta numarası
-    if kisi is None:
-        return None, None
-    off = float(kc.get('outsource_off_orani', 0.2) or 0)
-    return int(kisi), int(round(int(kisi) * len(dates) * (1 - off)))
+    return df_30.sort_values(['data_date', 'slot_30']).reset_index(drop=True)

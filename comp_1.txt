@@ -1,8 +1,1 @@
-# %% [KONTROL] son hafta Aralık günleriyle çözüldü mü?
-import inspect
-_d = pd.to_datetime(df_forecast[CONFIG['forecast_cols']['date']], dayfirst=True)
-print("1) df_forecast tarih aralığı :", _d.min().date(), "→", _d.max().date())
-print("2) HÜCRE 5 yeni sürüm mü     :", 'yardımcı günleri' in inspect.getsource(run_month_unified))
-print("   son hafta (_haftalar)     :", _haftalar(YEAR, MONTH)[-1])
-print("3) results_ek günleri        :", sorted(globals().get('results_ek', {})) or 'BOŞ')
-print("   results son gün           :", max(results))
+CONFIG['ceza']['vardiya_acma'].setdefault('gold', {})['hafta_sonu'] = {'inhouse': 300.0}   # deneme: gold h.sonu az vardiya

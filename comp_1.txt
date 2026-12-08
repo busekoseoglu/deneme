@@ -1,273 +1,133 @@
 # =============================================================================
-# İHTİYAÇ — bir yarım saatte kaç kişi gerekir, eksik kalırsa ceza ne
-# =============================================================================
-#   · Erlang-C (her çağrı en geç 30 sn içinde açılsın): erlang_c, calc_asa, find_optimal_agents
-#   · gün gün ihtiyaç tablosu: erlang_per_day (gece_kap_ihtiyac açıksa gece Kap ölçüsüyle)
-#   · iş birimi ölçüsü (1 kişi saatte 15 çağrı): kap_ihtiyac
-#   · eksik kalan her kişinin cezası: kapsama_cezasi
-#   · yalnız inhouse / yalnız outsource alt kuyruk minimumları: _build_subqueue_min_slots
+# ÖZET YAZDIRMA — haftalık özet tablosu (notebook için)
 # =============================================================================
 
-import copy                      # sözlüklerin kopyasını almak için
-import math                      # yukarı yuvarlama (ceil) gibi matematik işlemleri
-import pandas as pd              # tablo (DataFrame) işlemleri
+import pandas as pd              # tarih işlemleri
 
-from config_unified_v3_11 import gun_tipi, blok_coz
-from vardiya import SLOTS_30, is_slot_in_shift
-from veri_hazirlama import calculate_weighted_aht
+from vardiya import GUN_TR
 
 
-def erlang_c(agents, traffic):
-    """Erlang-C: bu kadar kişiyle gelen bir çağrının beklemeye düşme olasılığı (0-1).
+def print_ozet(ozet):
+    """solve_week'in özetini tablo olarak ekrana basar (aylık notebook her hafta çağırır).
 
-    agents  → sahadaki kişi (N)
-    traffic → yarım saatteki iş yükü, "kaç kişilik iş" (A) = çağrı × AHT ÷ 1800 sn
-    Kişi iş yükünden azsa ya da eşitse her çağrı bekler → 1.0.
+    Satırlar: eksik, fazla, saat tavanı aşımı, toplam kişi (gün gün) ve varsa: fazla
+    kadro dağıtımı, açık vardiya sayısı, Kap dengesi, ertesi güne bakış, devrik
+    hafta, 00:00 sabit kişi, kurulamayan alt kuyruk minimumu, kapsama oranı,
+    outsource ve PT kullanımı.
     """
-    if agents <= traffic or agents == 0:
-        return 1.0
-    # Önce Erlang-B (tüm kişiler meşgul olasılığı) 1 kişiden N kişiye adım adım hesaplanır:
-    #   B(1) = A / (1 + A),   B(i) = A·B(i−1) / (i + A·B(i−1))
-    # eb → o ana kadarki Erlang-B değeri, i → kişi sayısı (2, 3, …, N)
-    # (2026-12-07 düzeltme: başlangıç eskiden A/N idi → az kişili slotlarda ihtiyaç ±1 sapıyordu)
-    eb = traffic / (1 + traffic)
-    for i in range(2, int(agents) + 1):
-        eb = (traffic * eb) / (i + traffic * eb)
-    # Erlang-B'den Erlang-C'ye geçiş formülü
-    return min(eb / (1 - (traffic / agents) * (1 - eb)), 1.0)
-
-
-def calc_asa(agents, traffic, aht):
-    """Ortalama bekleme süresi (ASA), saniye.  ASA = beklemeye düşme olasılığı × AHT ÷ (N − A)
-
-    Kişi iş yükünden azsa kuyruk sonsuza uzar → 999 döner.
-    """
-    if agents <= traffic or agents == 0:
-        return 999
-    ec = erlang_c(agents, traffic)              # beklemeye düşme olasılığı
-    return (ec * (aht / 60)) / (agents - traffic) * 60
-
-
-def find_optimal_agents(calls, aht, slot, queue, config):
-    """Bir yarım saat için gereken kişi: ortalama bekleme hedefi tutan en az kişi + mola payı.
-
-    Dönüş: (mola dahil kişi, o kişiyle bekleme süresi sn, mola hariç kişi)
-    Adımlar:
-      1) traffic = çağrı × AHT(dk) ÷ 30 dk  → bu yarım saati kaç kişilik iş dolduruyor
-      2) iş yükünden başlayıp 1'er artırarak ASA ≤ target_asa (30 sn) olan ilk kişi sayısı → raw
-      3) mola payı (shrinkage) eklenir ve yukarı yuvarlanır: raw ÷ (1 − mola payı)
-    Örnek: 5 çağrı, AHT 190 sn → traffic 0,53 → raw 2 → mola %3 ile 2 ÷ 0,97 = 2,06 → 3
-    """
-    ecfg = config['queue_configs'][queue]['erlang']   # bu kuyruğun bu gün tipindeki Erlang ayarları
-    if calls == 0:
-        return 0, 0, 0
-    traffic = (calls * (aht / 60)) / ecfg['interval_minutes']
-    if traffic == 0:
-        return 0, 0, 0
-
-    min_a = math.ceil(traffic)                  # en az iş yükü kadar kişi
-    max_a = math.ceil(traffic * 3) + 10         # arama üst sınırı (bulunamazsa bu kullanılır)
-    raw = max_a
-    for a in range(min_a, max_a + 1):           # a → denenen kişi sayısı
-        if calc_asa(a, traffic, aht) <= ecfg['target_asa']:
-            raw = a
-            break
-
-    hour = int(slot[:2])
-    shrinkage_cfg = ecfg['shrinkage']           # {saat: mola payı} ya da tek sayı
-    if isinstance(shrinkage_cfg, dict):
-        shrinkage = shrinkage_cfg.get(hour, shrinkage_cfg.get('default', 0.10))
-    else:
-        shrinkage = shrinkage_cfg
-
-    final = math.ceil(raw / (1 - shrinkage))
-    asa = calc_asa(raw, traffic, aht)
-    return final, round(asa, 1), round(raw, 0)
-
-
-def calculate_erlang_all(df_calls_30, config):
-    """Yarım saatlik çağrı tablosunun her satırı ve her kuyruk için Erlang ihtiyacı.
-
-    Dönüş: tablo (date · slot · queue · label · calls · weighted_aht · erlang_need · asa)
-    Not: config'teki bütün kuyrukları hesaplar; erlang_per_day bunlardan yalnız istenen kuyruğu alır.
-    """
-    results = []
-    for _, row in df_calls_30.iterrows():       # row → bir gün + bir yarım saat
-        date = row['data_date']
-        slot = row['slot_30']
-        for queue, qcfg in config['queues'].items():
-            total_col = f"{queue}_total"
-            calls = row.get(total_col, 0)
-            if pd.isna(calls):
-                calls = 0
-            weighted_aht = calculate_weighted_aht(row, queue, slot, config)
-            need, asa, _ = find_optimal_agents(calls, weighted_aht, slot, queue, config)   # _ → mola hariç kişi (kullanılmıyor)
-            results.append({
-                'date': date, 'slot': slot, 'queue': queue,
-                'label': qcfg['label'], 'calls': int(calls),
-                'weighted_aht': weighted_aht, 'erlang_need': need, 'asa': asa
-            })
-    return pd.DataFrame(results)
-
-
-def kapsama_cezasi(config, gun_tipi_, slot, queue=None):
-    """Bu yarım saatte Erlang ihtiyacının altında kalan HER kişi için ceza puanı.
-
-    Sıra:
-      1) gece_bas_kapsama açık ve kuyruk listede, slot o saat aralığındaysa → onun cezası
-         (gold 00:00-03:30 → 20.000; akşam vardiyaları gece yarısı tepesini karşılasın diye)
-      2) gece saatleri (kapsama_gece_saat, 00:00-07:00) → kapsama_gece (3.000)
-         Gece eksiği bilerek ucuz: tek bir yoğun gece yarım saati için sabaha kadar kişi yazılmasın.
-      3) diğer saatler → gün tipinin cezası (kapsama_hafta_ici / kapsama_hafta_sonu, 50.000)
-    """
-    cz = config['ceza']
-    gb = config.get('gece_bas_kapsama') or {}   # gb → "gece başı" ayarı
-    if gb.get('enabled', False) and queue in (gb.get('kuyruklar') or []):
-        b, e = gb.get('saat', ('00:00', '03:30'))   # b → başlangıç, e → bitiş saati
-        if b <= slot < e:
-            return float(gb['ceza'])
-    taban = cz['kapsama_hafta_ici'] if gun_tipi_ == 'hafta_ici' else cz['kapsama_hafta_sonu']
-    gc = cz.get('kapsama_gece')                 # gc → gece cezası
-    if gc is not None:
-        b, e = cz.get('kapsama_gece_saat', ('00:00', '07:00'))
-        if b <= slot < e:
-            return min(taban, float(gc))        # gece cezası gündüzden büyük verilse bile gündüzü geçmez
-    return taban
-
-
-def kap_ihtiyac(cagri, saat, hr_cfg):
-    """İş birimi ölçüsüyle (Kap_RR) bu yarım saatin gerektirdiği kişi (ondalıklı).
-
-    1 kişi saatte cagri_adedi (15) çağrı açar → yarım saatte 7,5. Rapor etkisi ve
-    kapasite kaybı payı düşülür:
-      kişi başı yarım saatte açılan çağrı = (cagri_adedi ÷ 2) × (1 − rapor_etkisi − kapasite_kaybi)
-      gereken kişi                         = çağrı ÷ kişi başı açılan çağrı
-    Örnek: 68 çağrı, kayıp 0 → 68 ÷ 7,5 = 9,07 kişi
-    hr_cfg: o gün tipinin 'hourly_report' ayarları. Çağrı yoksa None döner.
-    (Excel'deki Kap_RR rapor ve kayıp kişisini tam sayıya yuvarlıyor; burada oran
-    yuvarlanmadan kullanıldığı için ±1 kişilik fark olabilir.)
-    """
-    if not cagri or cagri <= 0:
-        return None
-    h = int(str(saat)[:2])                      # '14:30' → 14
-    # _g(tablo, varsayılan): tabloda bu saat varsa onu, yoksa 'default'u, o da yoksa varsayılanı al
-    _g = lambda tbl, d: (tbl or {}).get(h, (tbl or {}).get('default', d))
-    re_ = float(_g(hr_cfg.get('rapor_etkisi'), 0) or 0)      # rapor etkisi oranı
-    kk_ = float(_g(hr_cfg.get('kapasite_kaybi'), 0) or 0)    # kapasite kaybı oranı
-    ca_ = float(_g(hr_cfg.get('cagri_adedi'), 15) or 15)     # kişi başı saatlik çağrı
-    pay = (ca_ / 2.0) * (1.0 - re_ - kk_)       # 1 kişinin yarım saatte açtığı çağrı
-    return (float(cagri) / pay) if pay > 0 else None
-
-
-def _build_subqueue_min_slots(df_calls_30, queue, target_date, erlang_by_slot, config):
-    """Bazı alt kuyrukların yalnız inhouse'a ya da yalnız outsource'a gitmesi kuralı:
-    o şirket tipinin her yarım saatte en az kaç kişi olması gerektiğini hesaplar.
-
-    Kural config'te: inhouse_only_subqueues / outsource_only_subqueues
-      örn. kitle 'retention_line' → yalnız inhouse, oran 1.0
-    Bir yarım saatte gereken en az kişi = yukarı yuvarla(ihtiyaç × alt kuyruğun çağrı payı × oran)
-    Örnek: ihtiyaç 40, retention çağrı payı %10, oran 1.0 → en az 4 inhouse
-    'hours' verilmişse kural yalnız o saatlerde geçerli.
-
-    Dönüş: ({slot: en az inhouse}, {slot: en az outsource})
-    """
-    target_date = pd.to_datetime(target_date)
-    df_day = df_calls_30[df_calls_30['data_date'] == target_date]   # yalnız bu günün satırları
-    if len(df_day) == 0:
-        return {}, {}
-
-    inhouse_min_by_slot = {}
-    outsource_min_by_slot = {}
-    total_col = f"{queue}_total"
-
-    # ---- yalnız inhouse alt kuyrukları ----
-    for item in config.get('inhouse_only_subqueues', {}).get(queue, []):
-        # item ya yalnız alt kuyruk adıdır ya da {'sub_queue', 'min_ratio', 'hours'} sözlüğü
-        sq_name = item if isinstance(item, str) else item['sub_queue']
-        min_ratio = 1.0 if isinstance(item, str) else item.get('min_ratio', 1.0)
-        hours = None if isinstance(item, str) else item.get('hours')
-        sq_col = f"{sq_name}_calls"
-        for _, row in df_day.iterrows():        # row → bu günün bir yarım saati
-            slot = row['slot_30']
-            erlang = erlang_by_slot.get(slot, 0)
-            if erlang <= 0:
-                continue
-            if hours and not is_slot_in_shift(slot, hours['start'], hours['end']):
-                continue                       # kural yalnız 'hours' saatlerinde geçerli
-            sq_calls = row.get(sq_col, 0) if sq_col in row.index else 0
-            total_calls = row.get(total_col, 0) if total_col in row.index else 0
-            if total_calls > 0 and sq_calls > 0:
-                call_ratio = sq_calls / total_calls        # alt kuyruğun çağrı payı
-                min_need = math.ceil(erlang * call_ratio * min_ratio)
-                inhouse_min_by_slot[slot] = inhouse_min_by_slot.get(slot, 0) + min_need
-
-    # ---- yalnız outsource alt kuyrukları (aynı hesap) ----
-    for item in config.get('outsource_only_subqueues', {}).get(queue, []):
-        sq_name = item if isinstance(item, str) else item['sub_queue']
-        min_ratio = 1.0 if isinstance(item, str) else item.get('min_ratio', 1.0)
-        hours = None if isinstance(item, str) else item.get('hours')
-        sq_col = f"{sq_name}_calls"
-        for _, row in df_day.iterrows():
-            slot = row['slot_30']
-            erlang = erlang_by_slot.get(slot, 0)
-            if erlang <= 0:
-                continue
-            if hours and not is_slot_in_shift(slot, hours['start'], hours['end']):
-                continue
-            sq_calls = row.get(sq_col, 0) if sq_col in row.index else 0
-            total_calls = row.get(total_col, 0) if total_col in row.index else 0
-            if total_calls > 0 and sq_calls > 0:
-                call_ratio = sq_calls / total_calls
-                min_need = math.ceil(erlang * call_ratio * min_ratio)
-                outsource_min_by_slot[slot] = outsource_min_by_slot.get(slot, 0) + min_need
-
-    return inhouse_min_by_slot, outsource_min_by_slot
-
-
-def _erlang_cfg(config, date_like):
-    """Config'i o günün tipine (hafta içi / Cmt / Pzr) göre düzleştirir.
-
-    find_optimal_agents ayarı config['queue_configs'][kuyruk]['erlang'] yolundan
-    okuyor; gün tipi katmanını bilmiyor. Burada o günün tipine ait bloklar bir
-    kademe yukarı taşınır. Bütün kuyruklar için yapılır, çünkü
-    calculate_erlang_all hepsini hesaplıyor. Orijinal config değişmez (kopya).
-    """
-    tip = gun_tipi(date_like)                   # 'hafta_ici' / 'cumartesi' / 'pazar'
-    qc = {q: config['queue_configs'][q][tip] for q in config['queues']}
-    yeni = copy.copy(config)
-    yeni['queue_configs'] = qc
-    return yeni
-
-
-def erlang_per_day(df_calls_30, queue, dates, config):
-    """Bir kuyruğun her gün, her yarım saat için gereken kişi sayısı.
-
-    Dönüş: {tarih: {slot: kişi}}   örn. {'2026-11-12': {'00:00': 9, '00:30': 7, ...}}
-    Her gün kendi gün tipinin mola payıyla hesaplanır (hafta içi, Cmt ve Pzr farklı).
-    gece_kap_ihtiyac açıksa listedeki kuyrukta gece saatleri Kap ölçüsüyle değiştirilir.
-    """
-    out = {}
-    for ds in dates:                            # ds → gün ('2026-11-12')
-        cfg_d = _erlang_cfg(config, ds)         # o günün tipine göre ayarlar
-        df_g = df_calls_30[df_calls_30['data_date'] == pd.to_datetime(ds)]   # bu günün satırları
-        if len(df_g) == 0:
-            out[ds] = {}
-            continue
-        df_e = calculate_erlang_all(df_g, config=cfg_d)
-        df_q = df_e[df_e['queue'] == queue]     # yalnız bu kuyruk
-        out[ds] = {s: int(v) for s, v in zip(df_q['slot'], df_q['erlang_need'])}   # s → slot, v → kişi
-        # GECE KAP İHTİYACI (gece_kap_ihtiyac): listedeki kuyrukta gece saatlerinde ihtiyaç
-        # Erlang yerine iş birimi ölçüsüyle: yukarı yuvarla(çağrı ÷ 7,5). Ekip gece Erlang'ı
-        # (1 çağrıda bile 2 kişi) kabul etmiyor. Gece "en az 1 kişi" kuralı solve_week'te ayrıca uygulanır.
-        _gk = config.get('gece_kap_ihtiyac') or {}
-        if _gk.get('enabled', False) and queue in (_gk.get('kuyruklar') or []):
-            _gk_b, _gk_e = _gk.get('saat', ('00:00', '07:00'))   # saat aralığı başı / sonu
-            _hr = blok_coz(config, queue, ds).get('hourly_report') or {}   # o günün kapasite ayarları
-            _col = f"{queue}_total"
-            _c = dict(zip(df_g['slot_30'], df_g[_col])) if _col in df_g.columns else {}   # {slot: çağrı}
-            for t in SLOTS_30:                  # t → slot
-                if _gk_b <= t < _gk_e:
-                    _k = kap_ihtiyac(_c.get(t, 0), t, _hr)   # ondalıklı kişi
-                    # 1e-9 çıkarılır: 2,0000000001 gibi hesap kırıntısı 3'e yuvarlanmasın
-                    out[ds][t] = math.ceil(_k - 1e-9) if _k else 0
-    return out
+    if not ozet:
+        print("  (özet yok)")
+        return
+    if 'toplam_kisi' not in ozet:               # çözüm bulunamadıysa özet yalnız durum içerir
+        print(f"  ⚠ durum: {ozet.get('durum')} — çözüm yok")
+        return
+    a, b = ozet['tarih_aralik']                 # haftanın ilk ve son günü
+    print(f"\n  ── {ozet['kuyruk']} · hafta {ozet['hafta']} · {a}→{b} "
+          f"({ozet['gun_sayisi']} gün) · amaç={ozet['amac']:,.0f} "
+          f"· {ozet.get('sure_sn')} sn"
+          + ('' if ozet.get('durum') == 'Optimal' else f" · {ozet.get('durum')}"))
+    # Gün gün basılan ana satırlar: (etiket, {gün: değer})
+    satir = [
+        ('kapsama açığı (kişi-slot)', ozet['kapsama_acik']),
+        ('RR fazlalığı (kişi-slot)',  ozet['rr_fazla']),
+        (('slot_cap aşımı (KAPALI)' if ozet.get('kap_denge') else 'slot_cap aşımı'),
+         ozet['slot_cap_asim']),
+        ('toplam kişi',               ozet['toplam_kisi']),
+    ]
+    gunler = list(ozet['toplam_kisi'])          # haftanın günleri
+    # Başlık satırı: Pzt Sal … ve Σ (toplam)
+    bas = '  ' + ' ' * 28 + ''.join(f"{GUN_TR[pd.to_datetime(d).weekday()]:>7}"
+                                     for d in gunler) + f"{'Σ':>8}"
+    print(bas)
+    for ad, d in satir:
+        vals = [d.get(g, 0) for g in gunler]
+        print('  ' + f"{ad:<28}" + ''.join(f"{v:>7}" for v in vals)
+              + f"{sum(vals):>8}")
+    if ozet['oran_sapma']:
+        print('  ' + f"{'outsource oran sapması':<28}"
+              + '  '.join(f"{g[-5:]}={v}" for g, v in ozet['oran_sapma'].items()))
+    _sd = ozet.get('surplus_dagitilan') or {}   # fazla kadro dağıtımı
+    if any(_sd.values()):
+        print('  ' + f"{'surplus dağıtılan (kişi)':<28}"
+              + ''.join(f"{_sd.get(g, 0):>7}" for g in gunler)
+              + f"{sum(_sd.values()):>8}")
+        if ozet.get('out_kadro_gun'):
+            print(f"  {'':28}(hafta içi outsource kadro/gün = {ozet['out_kadro_gun']})")
+    _va = ozet.get('vardiya_acma')              # açık vardiya sayıları {'şirket|gün': sayı}
+    if _va:
+        for _sk in sorted({k.split('|')[0] for k in _va}):   # _sk → şirket tipi
+            print('  ' + f"{'açık vardiya (' + _sk + ', cezalı)':<28}"
+                  + ''.join(f"{_va.get(f'{_sk}|{g}', 0):>7}" for g in gunler))
+    _kd = ozet.get('kap_denge')
+    if _kd:
+        print('  ' + f"{'Kap dengesi eksik (kişi-slot)':<28}"
+              + ''.join(f"{_kd[g]['alt']:>7.0f}" for g in gunler)
+              + f"{sum(v['alt'] for v in _kd.values()):>8.0f}   (Kap ihtiyacına göre)")
+        print('  ' + f"{'Kap dengesi fazla (kişi-slot)':<28}"
+              + ''.join(f"{_kd[g]['ust']:>7.0f}" for g in gunler)
+              + f"{sum(v['ust'] for v in _kd.values()):>8.0f}")
+        # Günün Kap_RR'ı (tavansız): 1 + (fazla − eksik) ÷ toplam Kap ihtiyacı
+        print('  ' + f"{'Kap_RR (gün, tavansız)':<28}"
+              + ''.join(f"{(100 * (1 + (_kd[g]['ust'] - _kd[g]['alt']) / _kd[g]['K'])):>6.1f}%"
+                        if _kd[g]['K'] else f"{'-':>7}" for g in gunler))
+    _kt = ozet.get('kap_taban_acik') or {}
+    if any((ozet.get('kap_taban_slot') or {}).values()):
+        print('  ' + f"{'Kap_RR taban açığı (kişi-slot)':<28}"
+              + ''.join(f"{_kt.get(g, 0):>7.0f}" for g in gunler)
+              + f"{sum(_kt.values()):>8.0f}"
+              + f"   (slot_cap ölçüsü: {ozet.get('slot_cap_olcu')})")
+    _eg = ozet.get('ertesi_gun')                # ertesi güne bakış
+    if _eg and _eg['hedef']:
+        _ac = sum(_eg['acik'].values())         # karşılanamayan
+        print('  ' + f"{'ertesi güne bakış':<28}{_eg['tarih'][5:]} gece: kendi vardiyası ~{_eg['baz']} kişi, "
+              f"üstü bu haftadan ({min(_eg['hedef'])}–{max(_eg['hedef'])}, tepe {max(_eg['hedef'].values())})"
+              + (f"  | karşılanamayan {_ac:.0f} kişi-slot → ertesi hafta kapatır" if _ac > 0.5 else "  | tamamı karşılandı")
+              + (f"  | tavan üstü {sum(_eg.get('fazla', {}).values()):.0f} kişi-slot"
+                 if sum(_eg.get('fazla', {}).values()) > 0.5 else ''))
+    _dv = ozet.get('devrik')                    # devrik hafta
+    if _dv:
+        _fark = {s: _dv['sonra'].get(s, 0) - k for s, k in _dv['once'].items()}   # vardiya → kişi farkı
+        print('  ' + f"{'devrik hafta (inhouse)':<28}{', '.join(g[5:] for g in _dv['gunler'])} ← "
+              f"{_dv['kaynak']} planı: {_dv['baz']} kişi → kadro "
+              f"{'/'.join(str(v) for v in sorted(set(_dv['kadro'].values())))}"
+              + (f"  | değişen: " + ', '.join(f"{s} {d:+d}" for s, d in _fark.items() if d)
+                 if any(_fark.values()) else '  | birebir aynı')
+              + (f"  | geçici vardiya: {', '.join(_dv['yeni_vardiya'])}" if _dv['yeni_vardiya'] else ''))
+    # Sabit kişi kuralı: _vb → başlangıç, _hd → hedef kişi, _gk → {gün: kişi}
+    for _vb, (_hd, _gk) in (ozet.get('vardiya_sabit_kisi') or {}).items():
+        print('  ' + f"{_vb + ' sabit kişi (hedef ' + str(_hd) + ')':<28}"
+              + ''.join(f"{_gk.get(g, 0):>7}" for g in gunler)
+              + ('   ✓' if all(_gk.get(g, 0) == _hd for g in gunler) else '   ⚠ hedeften sapan gün var'))
+    _k5 = ozet.get('alt_kuyruk_kurulamayan') or []
+    if _k5:
+        print('  ' + f"{'⚠ alt-kuyruk min KURULAMADI':<28}{len(_k5)} slot (kapsayan vardiya yok) "
+              + ', '.join(f"{d[5:]} {t} {c}≥{m}" for d, t, m, c in _k5[:4])
+              + (' …' if len(_k5) > 4 else ''))
+    _rg = ozet.get('rr_gun') or {}              # günlük Erlang karşılama oranı
+    if _rg:
+        print('  ' + f"{'kapsama oranı (1−eksik/ihtiyaç)':<28}"
+              + ''.join(f"{(100 * _rg[g]):>6.1f}%" if _rg.get(g) is not None else f"{'-':>7}"
+                        for g in gunler))
+    print('  ' + f"{'inhouse modu':<28}{ozet.get('inhouse_mod', 'sabit')}"
+          + (f"  · takım kapasitesi (haftalık zirve) Σ={sum(ozet['inhouse_kapasite'].values())}"
+             if ozet.get('inhouse_kapasite') else ''))
+    if ozet.get('outsource_hafta_seti') is not None:
+        print('  ' + f"{'outsource hafta içi seti':<28}{len(ozet['outsource_hafta_seti'])} vardiya: "
+              + ', '.join(ozet['outsource_hafta_seti']))
+    if ozet['adam_gun_butce']:
+        k = ozet['adam_gun_kullanilan']         # kullanılan outsource kişi-gün
+        t = ozet.get('adam_gun_hedef') or ozet['adam_gun_butce']   # hedef
+        sp = ozet.get('adam_gun_sapma', 0)      # sapma
+        print('  ' + f"{'adam-gün kullanımı':<28}{k} / {t}"
+              + (f"  sapma {sp}" if sp else '  ✓')
+              + (f"  | günlük en çok {ozet['outsource_gun_max']} / kadro {ozet['outsource_kisi']}"
+                 if ozet.get('outsource_kisi') else ''))
+    if ozet['pt_hedef']:
+        print('  ' + f"{'PT kişi-gün':<28}{ozet['pt_gerceklesen']} / {ozet['pt_hedef']}"
+              + (f"  sapma {ozet['pt_sapma']}" if ozet['pt_sapma'] else ''))
+    if ozet.get('yayma_zarf'):
+        # z = o gruptaki en kalabalık vardiya. Düşük z → kişiler yayılmış.
+        zz = ozet['yayma_zarf']
+        print('  ' + f"{'yayma zarfı (en kalabalık)':<28}"
+              + '  '.join(f"{ad.replace('inhouse_', 'in·').replace('outsource_', 'out·')[:12]}={v}"
+                          for ad, v in zz.items()))

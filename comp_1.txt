@@ -1,133 +1,212 @@
 # =============================================================================
-# ÖZET YAZDIRMA — haftalık özet tablosu (notebook için)
+# VARDİYA VE TAKVİM YARDIMCILARI
+# =============================================================================
+# Model-1'in vardiya ve gün hesapları:
+#   · yarım saatlik dilimler (slot), gün adları
+#   · bir vardiyanın hangi slotları kapsadığı (gece yarısını aşan kısım dahil)
+#   · vardiyanın hangi günlerde açılabildiği
+#   · ayın kaçıncı haftası, o günün kadrosu, outsource sınırları
+#   · başlangıç saatine göre maliyet çarpanı
+# Bu dosya modeli kurmaz; haftalik model (weekly_pipeline_unified_v3_11.py) bunları kullanır.
+#
+# VARDİYANIN KAPSADIĞI SLOTLAR (create_shift_coverage üç liste üretir):
+#   slots      → vardiyanın başladığı GÜNE düşen slotlar
+#   slots_d1   → gece yarısını aşıp ERTESİ güne düşen slotlar
+#   slots_full → ikisi birlikte
+#   Örnek 19:00-03:00: slots = 19:00 … 23:30, slots_d1 = 00:00 … 02:30
 # =============================================================================
 
-import pandas as pd              # tarih işlemleri
-
-from vardiya import GUN_TR
+import pandas as pd              # tablo (DataFrame) ve tarih işlemleri
 
 
-def print_ozet(ozet):
-    """solve_week'in özetini tablo olarak ekrana basar (aylık notebook her hafta çağırır).
+# Günün 48 yarım saatlik dilimi: ['00:00', '00:30', '01:00', ..., '23:30']
+#   h → saat (0..23), m → dakika ('00' ya da '30')
+SLOTS_30 = [f"{h:02d}:{m}" for h in range(24) for m in ['00', '30']]
+# Haftanın günleri, vardiya tablosundaki 'available_days' kolonunun kısaltmalarıyla
+TUM_GUN = ('Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun')
+# Gün adları, ekrana basılan özetler ve gün kuralları için (weekday(): Pzt=0 … Pzr=6)
+GUN_TR = ['Pzt', 'Sal', 'Çar', 'Per', 'Cum', 'Cmt', 'Pzr']
 
-    Satırlar: eksik, fazla, saat tavanı aşımı, toplam kişi (gün gün) ve varsa: fazla
-    kadro dağıtımı, açık vardiya sayısı, Kap dengesi, ertesi güne bakış, devrik
-    hafta, 00:00 sabit kişi, kurulamayan alt kuyruk minimumu, kapsama oranı,
-    outsource ve PT kullanımı.
+
+def bas_saati_normalize(x):
+    """Saati HH:MM biçimine getirir, 24'ü 0 yapar:  '24:00' → '00:00',  '7:30' değil '07:30' beklenir."""
+    return f"{int(str(x)[:2]) % 24:02d}:{str(x)[3:5]}"
+
+def is_slot_in_shift(slot, start, end):
+    """Bu yarım saat (slot) bu vardiyanın içinde mi?  True / False
+
+    Saatler metin olarak karşılaştırılır ('09:00' < '17:00' doğru çalışır,
+    çünkü hepsi aynı HH:MM biçiminde).
+      Normal vardiya (09:00-18:00): başlangıç ≤ slot < bitiş
+      Gece yarısını aşan (19:00-03:00): slot ≥ 19:00 YA DA slot < 03:00
     """
-    if not ozet:
-        print("  (özet yok)")
-        return
-    if 'toplam_kisi' not in ozet:               # çözüm bulunamadıysa özet yalnız durum içerir
-        print(f"  ⚠ durum: {ozet.get('durum')} — çözüm yok")
-        return
-    a, b = ozet['tarih_aralik']                 # haftanın ilk ve son günü
-    print(f"\n  ── {ozet['kuyruk']} · hafta {ozet['hafta']} · {a}→{b} "
-          f"({ozet['gun_sayisi']} gün) · amaç={ozet['amac']:,.0f} "
-          f"· {ozet.get('sure_sn')} sn"
-          + ('' if ozet.get('durum') == 'Optimal' else f" · {ozet.get('durum')}"))
-    # Gün gün basılan ana satırlar: (etiket, {gün: değer})
-    satir = [
-        ('kapsama açığı (kişi-slot)', ozet['kapsama_acik']),
-        ('RR fazlalığı (kişi-slot)',  ozet['rr_fazla']),
-        (('slot_cap aşımı (KAPALI)' if ozet.get('kap_denge') else 'slot_cap aşımı'),
-         ozet['slot_cap_asim']),
-        ('toplam kişi',               ozet['toplam_kisi']),
-    ]
-    gunler = list(ozet['toplam_kisi'])          # haftanın günleri
-    # Başlık satırı: Pzt Sal … ve Σ (toplam)
-    bas = '  ' + ' ' * 28 + ''.join(f"{GUN_TR[pd.to_datetime(d).weekday()]:>7}"
-                                     for d in gunler) + f"{'Σ':>8}"
-    print(bas)
-    for ad, d in satir:
-        vals = [d.get(g, 0) for g in gunler]
-        print('  ' + f"{ad:<28}" + ''.join(f"{v:>7}" for v in vals)
-              + f"{sum(vals):>8}")
-    if ozet['oran_sapma']:
-        print('  ' + f"{'outsource oran sapması':<28}"
-              + '  '.join(f"{g[-5:]}={v}" for g, v in ozet['oran_sapma'].items()))
-    _sd = ozet.get('surplus_dagitilan') or {}   # fazla kadro dağıtımı
-    if any(_sd.values()):
-        print('  ' + f"{'surplus dağıtılan (kişi)':<28}"
-              + ''.join(f"{_sd.get(g, 0):>7}" for g in gunler)
-              + f"{sum(_sd.values()):>8}")
-        if ozet.get('out_kadro_gun'):
-            print(f"  {'':28}(hafta içi outsource kadro/gün = {ozet['out_kadro_gun']})")
-    _va = ozet.get('vardiya_acma')              # açık vardiya sayıları {'şirket|gün': sayı}
-    if _va:
-        for _sk in sorted({k.split('|')[0] for k in _va}):   # _sk → şirket tipi
-            print('  ' + f"{'açık vardiya (' + _sk + ', cezalı)':<28}"
-                  + ''.join(f"{_va.get(f'{_sk}|{g}', 0):>7}" for g in gunler))
-    _kd = ozet.get('kap_denge')
-    if _kd:
-        print('  ' + f"{'Kap dengesi eksik (kişi-slot)':<28}"
-              + ''.join(f"{_kd[g]['alt']:>7.0f}" for g in gunler)
-              + f"{sum(v['alt'] for v in _kd.values()):>8.0f}   (Kap ihtiyacına göre)")
-        print('  ' + f"{'Kap dengesi fazla (kişi-slot)':<28}"
-              + ''.join(f"{_kd[g]['ust']:>7.0f}" for g in gunler)
-              + f"{sum(v['ust'] for v in _kd.values()):>8.0f}")
-        # Günün Kap_RR'ı (tavansız): 1 + (fazla − eksik) ÷ toplam Kap ihtiyacı
-        print('  ' + f"{'Kap_RR (gün, tavansız)':<28}"
-              + ''.join(f"{(100 * (1 + (_kd[g]['ust'] - _kd[g]['alt']) / _kd[g]['K'])):>6.1f}%"
-                        if _kd[g]['K'] else f"{'-':>7}" for g in gunler))
-    _kt = ozet.get('kap_taban_acik') or {}
-    if any((ozet.get('kap_taban_slot') or {}).values()):
-        print('  ' + f"{'Kap_RR taban açığı (kişi-slot)':<28}"
-              + ''.join(f"{_kt.get(g, 0):>7.0f}" for g in gunler)
-              + f"{sum(_kt.values()):>8.0f}"
-              + f"   (slot_cap ölçüsü: {ozet.get('slot_cap_olcu')})")
-    _eg = ozet.get('ertesi_gun')                # ertesi güne bakış
-    if _eg and _eg['hedef']:
-        _ac = sum(_eg['acik'].values())         # karşılanamayan
-        print('  ' + f"{'ertesi güne bakış':<28}{_eg['tarih'][5:]} gece: kendi vardiyası ~{_eg['baz']} kişi, "
-              f"üstü bu haftadan ({min(_eg['hedef'])}–{max(_eg['hedef'])}, tepe {max(_eg['hedef'].values())})"
-              + (f"  | karşılanamayan {_ac:.0f} kişi-slot → ertesi hafta kapatır" if _ac > 0.5 else "  | tamamı karşılandı")
-              + (f"  | tavan üstü {sum(_eg.get('fazla', {}).values()):.0f} kişi-slot"
-                 if sum(_eg.get('fazla', {}).values()) > 0.5 else ''))
-    _dv = ozet.get('devrik')                    # devrik hafta
-    if _dv:
-        _fark = {s: _dv['sonra'].get(s, 0) - k for s, k in _dv['once'].items()}   # vardiya → kişi farkı
-        print('  ' + f"{'devrik hafta (inhouse)':<28}{', '.join(g[5:] for g in _dv['gunler'])} ← "
-              f"{_dv['kaynak']} planı: {_dv['baz']} kişi → kadro "
-              f"{'/'.join(str(v) for v in sorted(set(_dv['kadro'].values())))}"
-              + (f"  | değişen: " + ', '.join(f"{s} {d:+d}" for s, d in _fark.items() if d)
-                 if any(_fark.values()) else '  | birebir aynı')
-              + (f"  | geçici vardiya: {', '.join(_dv['yeni_vardiya'])}" if _dv['yeni_vardiya'] else ''))
-    # Sabit kişi kuralı: _vb → başlangıç, _hd → hedef kişi, _gk → {gün: kişi}
-    for _vb, (_hd, _gk) in (ozet.get('vardiya_sabit_kisi') or {}).items():
-        print('  ' + f"{_vb + ' sabit kişi (hedef ' + str(_hd) + ')':<28}"
-              + ''.join(f"{_gk.get(g, 0):>7}" for g in gunler)
-              + ('   ✓' if all(_gk.get(g, 0) == _hd for g in gunler) else '   ⚠ hedeften sapan gün var'))
-    _k5 = ozet.get('alt_kuyruk_kurulamayan') or []
-    if _k5:
-        print('  ' + f"{'⚠ alt-kuyruk min KURULAMADI':<28}{len(_k5)} slot (kapsayan vardiya yok) "
-              + ', '.join(f"{d[5:]} {t} {c}≥{m}" for d, t, m, c in _k5[:4])
-              + (' …' if len(_k5) > 4 else ''))
-    _rg = ozet.get('rr_gun') or {}              # günlük Erlang karşılama oranı
-    if _rg:
-        print('  ' + f"{'kapsama oranı (1−eksik/ihtiyaç)':<28}"
-              + ''.join(f"{(100 * _rg[g]):>6.1f}%" if _rg.get(g) is not None else f"{'-':>7}"
-                        for g in gunler))
-    print('  ' + f"{'inhouse modu':<28}{ozet.get('inhouse_mod', 'sabit')}"
-          + (f"  · takım kapasitesi (haftalık zirve) Σ={sum(ozet['inhouse_kapasite'].values())}"
-             if ozet.get('inhouse_kapasite') else ''))
-    if ozet.get('outsource_hafta_seti') is not None:
-        print('  ' + f"{'outsource hafta içi seti':<28}{len(ozet['outsource_hafta_seti'])} vardiya: "
-              + ', '.join(ozet['outsource_hafta_seti']))
-    if ozet['adam_gun_butce']:
-        k = ozet['adam_gun_kullanilan']         # kullanılan outsource kişi-gün
-        t = ozet.get('adam_gun_hedef') or ozet['adam_gun_butce']   # hedef
-        sp = ozet.get('adam_gun_sapma', 0)      # sapma
-        print('  ' + f"{'adam-gün kullanımı':<28}{k} / {t}"
-              + (f"  sapma {sp}" if sp else '  ✓')
-              + (f"  | günlük en çok {ozet['outsource_gun_max']} / kadro {ozet['outsource_kisi']}"
-                 if ozet.get('outsource_kisi') else ''))
-    if ozet['pt_hedef']:
-        print('  ' + f"{'PT kişi-gün':<28}{ozet['pt_gerceklesen']} / {ozet['pt_hedef']}"
-              + (f"  sapma {ozet['pt_sapma']}" if ozet['pt_sapma'] else ''))
-    if ozet.get('yayma_zarf'):
-        # z = o gruptaki en kalabalık vardiya. Düşük z → kişiler yayılmış.
-        zz = ozet['yayma_zarf']
-        print('  ' + f"{'yayma zarfı (en kalabalık)':<28}"
-              + '  '.join(f"{ad.replace('inhouse_', 'in·').replace('outsource_', 'out·')[:12]}={v}"
-                          for ad, v in zz.items()))
+    if start <= end:
+        return start <= slot < end
+    else:
+        return slot >= start or slot < end
+
+def get_time_cost_multiplier(queue, company_type, start_hour, config,
+                             gun_tipi=None):
+    """Vardiyanın başlangıç saatine göre maliyet çarpanı (bulunamazsa 1.0).
+
+    Config'teki time_cost_multipliers tablosundan okur:
+      {gün tipi: {kuyruk: {'inhouse'/'outsource': {başlangıç saati: çarpan}}}}
+    Örnek: hafta içi gold inhouse 07:00 → 15.0 → 07:00 vardiyası 15 kat pahalı;
+    model mecbur kalmadıkça 07:00'de inhouse vardiyası açmaz.
+    Tabloda gün tipi katmanı yoksa (eski biçim) tablo doğrudan kuyruk anahtarlarıyla okunur.
+    """
+    tbl = config.get('time_cost_multipliers', {}) or {}
+    if 'hafta_ici' in tbl:                      # gün tipi katmanı var → o günün tablosunu seç
+        tbl = tbl.get(gun_tipi or config.get('_gun_tipi') or 'hafta_ici',
+                      tbl.get('hafta_ici', {})) or {}
+    # Kuyruğun tablosu; yoksa 'default' satırı
+    time_mults = tbl.get(queue, tbl.get('default', {})) or {}
+    return time_mults.get(company_type, {}).get(start_hour, 1.0)
+
+def _shift_available_on_day(shift_row_or_dict, day_label):
+    """Vardiya bu gün açılabilir mi? (vardiya tablosundaki 'available_days' kolonu)
+
+    day_label: 'Mon' … 'Sun'.  'available_days' boşsa vardiya her gün açılabilir.
+    'available_days' metin ('Mon,Tue,Sat'), liste ya da küme olabilir.
+    """
+    if hasattr(shift_row_or_dict, 'get'):       # tablo satırı ya da sözlük
+        avail = shift_row_or_dict.get('available_days')
+    else:
+        avail = getattr(shift_row_or_dict, 'available_days', None)
+    if avail is None or (isinstance(avail, float) and pd.isna(avail)):   # boş → her gün
+        return True
+    if isinstance(avail, (list, tuple, set)):
+        return day_label in avail
+    if isinstance(avail, str):                  # 'Mon, Tue' → ['Mon', 'Tue']
+        return day_label in [x.strip() for x in avail.split(',')]
+    return True
+
+def _classify_shifts_by_days(df_shifts, day_labels):
+    """Her vardiyanın açılabildiği günler.  Dönüş: {vardiya anahtarı: {'Mon', 'Tue', ...}}
+
+    Vardiya anahtarı = '<vardiya adı>_<şirket>'  (create_shift_coverage ile aynı).
+    """
+    out = {}
+    for _, row in df_shifts.iterrows():         # row → vardiya tablosunun bir satırı
+        key = f"{row['shift']}_{row['company']}"
+        active_days = {d for d in day_labels if _shift_available_on_day(row, d)}   # d → gün kısaltması
+        out[key] = active_days
+    return out
+
+def _date_to_day_label(date_str):
+    """'2026-02-09' → 'Mon'   (tarihin haftanın hangi günü olduğu)"""
+    d = pd.to_datetime(date_str)
+    return ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'][d.weekday()]   # weekday(): Pzt=0 … Pzr=6
+
+def _week_of_month(date_str):
+    """Tarih ayın kaçıncı haftasında?  (1'den başlar)
+
+    Kural: ayın 1'i her zaman 1. hafta; her Pazartesi yeni hafta başlar; hafta
+    ay sınırını geçmez. Kadro ve outsource tablolarındaki 'hafta_N' bu numaradır.
+
+    Örnek Kasım 2026 (1 Kasım Pazar):
+      1 Kasım → 1 · 2-8 Kasım → 2 · 9-15 → 3 · 16-22 → 4 · 23-29 → 5 · 30 Kasım → 6
+    Formül: (ayın günü + ayın 1'inin hafta günü − 1) // 7 + 1   (hafta günü: Pzt=0 … Pzr=6)
+    """
+    d = pd.to_datetime(date_str)
+    first_day = d.replace(day=1)                # aynı ayın 1'i
+    first_weekday = first_day.weekday()         # ayın 1'i haftanın hangi günü (Pzt=0)
+    return ((d.day + first_weekday - 1) // 7) + 1   # // → tam sayı bölme
+
+def create_shift_coverage(df_shifts, config):
+    """Vardiya listesi → her vardiyanın kapsadığı yarım saatler.
+
+    Dönüş: {vardiya anahtarı: {'shift', 'company', 'start', 'end',
+                               'slots', 'slots_d1', 'slots_full'}}
+    Vardiya anahtarı = '<vardiya adı>_<şirket>', örn. 'V19_03_inhouse'.
+    """
+    scol = config['shift_columns']              # vardiya tablosundaki kolon adları
+    cov = {}                                    # dönecek sonuç ("coverage" = kapsama)
+    for _, row in df_shifts.iterrows():         # row → bir vardiya
+        shift = row[scol['shift']]              # vardiya adı
+        start = str(row[scol['start']])[:5]     # '19:00:00' gelirse '19:00'
+        end = str(row[scol['end']])[:5]
+        company = row[scol['company']]          # 'inhouse' / 'outsource'
+        key = f"{shift}_{company}"
+        # Vardiyanın kapsadığı bütün yarım saatler (iki güne yayılsa da)
+        slots_full = [s for s in SLOTS_30 if is_slot_in_shift(s, start, end)]   # s → slot
+        # Başlangıç saati, 24 → 0 çevrilerek ('24:00' → '00:00'). _bn = "başlangıç, normalize"
+        _bn = f"{int(start[:2]) % 24:02d}:{start[3:5]}"
+        # Başlangıçtan sonraki slotlar aynı güne, başlangıçtan önceki slotlar ertesi güne ait.
+        # 19:00-03:00 → slots: 19:00 … 23:30 · slots_d1: 00:00 … 02:30
+        # 00:00-08:00 gibi gece vardiyasında hiçbir slot 00:00'dan küçük olmadığı için slots_d1 boş kalır.
+        slots = [s for s in slots_full if s >= _bn]
+        slots_d1 = [s for s in slots_full if s < _bn]
+        cov[key] = {'shift': shift, 'company': company,
+                    'start': start, 'end': end, 'slots': slots,
+                    'slots_d1': slots_d1, 'slots_full': slots_full}
+    return cov
+
+def pt_vardiyalari(config):
+    """Config'teki part-time vardiyalarını (örn. '09:00-13:00') kapsama sözlüğüne çevirir.
+
+    create_shift_coverage ile aynı biçim; şirket 'part_time'. Anahtar örn. 'pt_0900_1300'.
+    Part-time kapalıysa boş sözlük döner. Saatler her gün tipinde aynıdır.
+    """
+    pt = config.get('part_time', {}) or {}
+    if not pt.get('enabled', False):
+        return {}
+    out = {}
+    for s in pt.get('shifts', []):              # s → '09:00-13:00'
+        bas, bit = s.split('-')                 # bas → başlangıç, bit → bitiş
+        tum = [t for t in SLOTS_30 if is_slot_in_shift(t, bas, bit)]   # kapsadığı tüm slotlar
+        bn = f"{int(bas[:2]) % 24:02d}:{bas[3:5]}"                      # başlangıç (24 → 0)
+        key = f"pt_{bas.replace(':', '')}_{bit.replace(':', '')}"
+        out[key] = {
+            'shift': key, 'company': 'part_time', 'start': bas, 'end': bit,
+            'slots':    [t for t in tum if t >= bn],    # aynı güne düşen
+            'slots_d1': [t for t in tum if t <  bn],    # ertesi güne düşen
+            'slots_full': tum,
+        }
+    return out
+
+def _resolve_kadro(kadro_value, date_str=None):
+    """Bir günün kadro değeri (config kadro tablosundan).  Sıra: tarih > hafta_N > default
+
+    kadro_value tek sayı olabilir (her gün aynı) ya da sözlük:
+      'YYYY-MM-DD' → o güne özel değer (en öncelikli)
+      'hafta_N'    → ayın N. haftası (_week_of_month ile)
+      'default'    → diğerleri
+
+    Örnek: d = {'2026-02-09': 500, 'hafta_3': 410, 'default': 380}
+      2026-02-09 → 500 (tarih)   ·   2026-02-10 → 410 (hafta_3)   ·   2026-02-16 → 380 (hafta_4 yok → default)
+    Haftanın günü (Pzt, Sal …) katmanı bilerek yok: hafta içi inhouse 5 gün aynı
+    çalıştığı için gün gün farklı kadro anlamsız olurdu.
+    """
+    if isinstance(kadro_value, (int, float)):
+        return int(kadro_value)
+    if isinstance(kadro_value, dict):
+        # 1) Belirli tarih
+        if date_str and date_str in kadro_value:
+            return int(kadro_value[date_str])
+        # 2) Ayın N. haftası
+        if date_str:
+            week_key = f"hafta_{_week_of_month(date_str)}"
+            if week_key in kadro_value:
+                return int(kadro_value[week_key])
+        # 3) Varsayılan
+        return int(kadro_value.get('default', 0))
+    return 0
+
+def outsource_kadro(config, queue, dates):
+    """Haftanın outsource sınırları: (günlük kişi, haftalık kişi-gün).
+
+    kişi     = kadro['outsource_kisi'][kuyruk]['hafta_N']   → bir günde en fazla bu kadar outsource
+    kişi-gün = kişi × haftadaki gün × (1 − off oranı)        → haftada en fazla bu kadar kişi-gün
+    Örnek: 340 kişi, 7 gün, %20 off → 340 × 7 × 0,8 = 1904 kişi-gün
+    Kuyrukta outsource yoksa ya da o hafta için değer yoksa (None, None).
+    """
+    kc = config.get('kadro', {}) or {}
+    tbl = (kc.get('outsource_kisi') or {}).get(queue)
+    if not tbl or not dates:
+        return None, None
+    kisi = tbl.get(f"hafta_{_week_of_month(dates[0])}", tbl.get('default'))   # haftanın ilk gününün hafta numarası
+    if kisi is None:
+        return None, None
+    off = float(kc.get('outsource_off_orani', 0.2) or 0)
+    return int(kisi), int(round(int(kisi) * len(dates) * (1 - off)))

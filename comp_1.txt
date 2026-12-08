@@ -1,6 +1,87 @@
-eski = pickle.load(open(CACHE_FILE.replace('.pkl', '_eski.pkl'), 'rb'))
-fark = [(g, q) for g in sorted(set(eski) | set(results))
-        for q in sorted(set(eski.get(g, {})) | set(results.get(g, {})))
-        if ((eski.get(g, {}).get(q) or {}).get('mip_info') or {}).get('assignments')
-        != ((results.get(g, {}).get(q) or {}).get('mip_info') or {}).get('assignments')]
-print('Fark yok, atamalar aynı' if not fark else fark)
+def _devrik_hazirla(self):
+        """DEVRİK HAFTA: ilk haftanın hafta içi günleri önceki ayın planıyla devam eder.
+
+        Ay Salı-Cuma arasında başlıyorsa Model-2 o hafta önceki ayın takım düzeniyle
+        devam ediyor. Bu yüzden Model-1 de inhouse'u önceki ayın son gününün vardiya
+        dağılımına bağlar (kural_devrik). Önceki planda olup bu kuyruğun vardiya
+        listesinde olmayan bir saat varsa (ör. 12:00-21:00) yalnız o günler için geçici
+        bir inhouse vardiyası açılır. Outsource ve PT serbesttir.
+          dv['gunler'] → devrik günler · dv['hedef'] → {vardiya: önceki aydaki kişi}
+          dv['yeni']   → geçici açılan vardiyalar · dv['kaynak'] → önceki ayın son günü
+        """
+        # GİRDİ (self.devrik, notebook'taki devrik_dagilim üretir). Örnek: ay 2 Aralık Çarşamba başlıyor:
+        #   devrik = {'gunler':     ['2026-12-02', '2026-12-03', '2026-12-04'],   # ayın 1'i .. ilk Cuma
+        #             'kaynak_gun': '2026-11-30',                                 # önceki ayın son günü
+        #             'vardiya':    {('08:00', '17:00'): 12,                      # (başlangıç, bitiş): kişi
+        #                            ('12:00', '21:00'): 3, ...}}
+        #   Ay Pazartesi / Cumartesi / Pazar başlıyorsa notebook devrik=None gönderir.
+        #
+        # ÇIKTI (self.dv). Devrik yoksa None; varsa:
+        #   {'gunler': ['2026-12-02', ...],      # BU haftadaki devrik günler
+        #    'kaynak': '2026-11-30',
+        #    'hedef':  {'V08_17_inhouse': 12, 'DV_1200_2100': 3},   # vardiya anahtarı → önceki aydaki kişi
+        #    'yeni':   ['DV_1200_2100']}         # listede olmadığı için geçici açılan vardiyalar
+        # kural_devrik ve kural_en_az_kisi bu dv'yi okur.
+
+        devrik, cov = self.devrik, self.cov     # kısaltmalar
+        self.dv = None                          # varsayılan: devrik yok → hafta normal planlanır
+
+        # (1) Devrik bilgisi gelmiş mi ve içinde vardiya dağılımı var mı?
+        #     devrik None ise (ay Pzt/Cmt/Pzr başlıyor) ya da dağılım boşsa hiçbir şey yapılmaz.
+        if devrik and devrik.get('vardiya'):
+
+            # (2) _dvg → bu haftanın günlerinden hangileri devrik gün?
+            #     Notebook devrik bilgisini AYIN BÜTÜN HAFTALARINA gönderir; yalnız ilk haftanın
+            #     günleri devrik listesinde olduğu için 2., 3. … haftalarda _dvg boş çıkar.
+            #     Hafta sonu günleri alınmaz (gun_tipi == 'hafta_ici' şartı).
+            _dvg = [d for d in self.dates                              # d → bu haftanın bir günü
+                    if d in set(devrik.get('gunler') or [])            #   devrik günlerden biri mi
+                    and gun_tipi(d) == 'hafta_ici']                    #   ve hafta içi mi
+
+            # (3) Bu haftada devrik gün varsa (yalnız ilk hafta) dv kurulur
+            if _dvg:
+                dv = {'gunler': _dvg, 'kaynak': devrik.get('kaynak_gun'), 'hedef': {}, 'yeni': []}
+
+                # _nz → saati HH:MM yapan ve '24:00'ü '00:00' yapan fonksiyonun kısa adı.
+                #       İki tablodaki saatler farklı yazılmış olabilir ('24:00' / '00:00'); eşleşsin diye.
+                _nz = bas_saati_normalize
+
+                # (4) _inh0 → bu kuyruğun inhouse vardiyalarını SAATLERİNDEN bulmak için sözlük:
+                #       {('08:00', '17:00'): 'V08_17_inhouse', ('19:00', '03:00'): 'V19_03_inhouse', ...}
+                #     Önceki ayın planında vardiya adı değil saatler var; eşleştirme saatle yapılır.
+                _inh0 = {(_nz(cov[s]['start']), _nz(cov[s]['end'])): s     # (başlangıç, bitiş) → anahtar
+                         for s in cov
+                         if cov[s]['company'] == self.inhouse_value}       # yalnız inhouse vardiyaları
+
+                # (5) Önceki ayın her vardiyası için: bu kuyrukta karşılığı hangi vardiya?
+                #     _st → başlangıç, _en → bitiş, _k → önceki ayın son günü o vardiyadaki kişi
+                for (_st, _en), _k in sorted(devrik['vardiya'].items()):
+                    if int(_k) <= 0:
+                        continue                                    # kimsenin çalışmadığı vardiya atlanır
+
+                    # (5a) Aynı saatli vardiya bu kuyruğun listesinde var mı? Yoksa None.
+                    _s = _inh0.get((_nz(_st), _nz(_en)))
+
+                    # (5b) Yoksa GEÇİCİ vardiya aç: önceki ayda 12:00-21:00 çalışıldıysa ama
+                    #      vardiya listesinde 12:00-21:00 yoksa, yalnız devrik günler için eklenir.
+                    #      Böylece o kişiler kaybolmaz, aynı saatte çalışmaya devam eder.
+                    if _s is None:
+                        _s = f"DV_{_st.replace(':', '')}_{_en.replace(':', '')}"   # ör. 'DV_1200_2100'
+                        # Geçici vardiyanın slotları, create_shift_coverage ile aynı yöntemle:
+                        _tum = [t for t in SLOTS_30 if is_slot_in_shift(t, _st, _en)]   # kapsadığı bütün slotlar
+                        _bn = f"{int(_st[:2]) % 24:02d}:{_st[3:5]}"                     # başlangıç (24 → 0)
+                        cov[_s] = {'shift': _s, 'company': self.inhouse_value,
+                                   'start': _st, 'end': _en,
+                                   'slots': [t for t in _tum if t >= _bn],      # başladığı güne düşen
+                                   'slots_d1': [t for t in _tum if t < _bn],    # ertesi güne sarkan
+                                   'slots_full': _tum,
+                                   # yalnız devrik günlerde açılabilir ({'Wed', 'Thu', 'Fri'} gibi)
+                                   'available_days': {self.gun_etiket[d] for d in _dvg}}
+                        dv['yeni'].append(_s)
+
+                    # (5c) Hedef: bu vardiyada önceki ayın kişi sayısı. "+=" çünkü iki farklı yazım
+                    #      ('24:00-08:00' ve '00:00-08:00') aynı vardiyaya düşebilir; kişiler toplanır.
+                    dv['hedef'][_s] = dv['hedef'].get(_s, 0) + int(_k)
+
+                # (6) Hazırlanan bilgiyi modele kaydet; kurallar self.dv'den okur
+                self.dv = dv

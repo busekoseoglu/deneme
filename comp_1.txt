@@ -1,28 +1,42 @@
 import pickle
 
-ESKI_PICKLE = 'm1_2026_11_xxxxx_eski.pkl'      # _11 koşusu
-YENI_PICKLE = 'm1_2026_11_yyyyy.pkl'           # yeni sistemin yazdığı (koşuda "pickle dosyası:" satırında)
+ESKI_PICKLE = 'm1_2026_11_xxxxx_eski.pkl'      # bölünmemiş eski kod
+YENI_PICKLE = 'm1_2026_11_yyyyy.pkl'           # yeni notebook (HÜCRE 6'daki "pickle dosyası:" satırı)
 
 with open(ESKI_PICKLE, 'rb') as dosya:
     eski = pickle.load(dosya)
 with open(YENI_PICKLE, 'rb') as dosya:
     yeni = pickle.load(dosya)
 
+def gunun_plani(sonuc, gun, kuyruk):
+    """O gün o kuyruğun mip_info'su (yoksa boş sözlük)"""
+    return (((sonuc.get(gun) or {}).get(kuyruk) or {}).get('mip_info')) or {}
+
 print(f"gün sayısı: eski {len(eski)} · yeni {len(yeni)}")
-fark_sayisi = 0
-# Her gün ve her kuyruk için vardiya atamalarını karşılaştır
-for gun in sorted(set(eski) | set(yeni)):
-    for kuyruk in sorted(set(eski.get(gun) or {}) | set(yeni.get(gun) or {})):
-        eski_atama = (((eski.get(gun) or {}).get(kuyruk) or {}).get('mip_info') or {}).get('assignments') or {}
-        yeni_atama = (((yeni.get(gun) or {}).get(kuyruk) or {}).get('mip_info') or {}).get('assignments') or {}
-        # Yalnız kişisi olan vardiyalar (0 kişilik vardiya fark sayılmasın)
-        eski_atama = {vardiya: kisi for vardiya, kisi in eski_atama.items() if kisi}
-        yeni_atama = {vardiya: kisi for vardiya, kisi in yeni_atama.items() if kisi}
+print(f"yalnız eskide olan günler: {sorted(set(eski) - set(yeni))}")
+print(f"yalnız yenide olan günler: {sorted(set(yeni) - set(eski))}")
+
+ortak_gunler = sorted(set(eski) & set(yeni))
+kuyruk_listesi = sorted({kuyruk for gun in ortak_gunler for kuyruk in (eski[gun] or {})})
+farkli_gunler = []
+# 1) Kuyruk bazında ay toplamı: kişi-gün ve eksik
+for kuyruk in kuyruk_listesi:
+    eski_kisi = sum(sum(gunun_plani(eski, gun, kuyruk).get('assignments', {}).values()) for gun in ortak_gunler)
+    yeni_kisi = sum(sum(gunun_plani(yeni, gun, kuyruk).get('assignments', {}).values()) for gun in ortak_gunler)
+    eski_eksik = sum(gunun_plani(eski, gun, kuyruk).get('total_shortfall', 0) for gun in ortak_gunler)
+    yeni_eksik = sum(gunun_plani(yeni, gun, kuyruk).get('total_shortfall', 0) for gun in ortak_gunler)
+    print(f"  {kuyruk:<9} kişi-gün eski {eski_kisi} · yeni {yeni_kisi}   eksik eski {eski_eksik} · yeni {yeni_eksik}")
+
+# 2) Gün gün vardiya atamaları
+for gun in ortak_gunler:
+    for kuyruk in kuyruk_listesi:
+        eski_atama = {vardiya: kisi for vardiya, kisi in gunun_plani(eski, gun, kuyruk).get('assignments', {}).items() if kisi}
+        yeni_atama = {vardiya: kisi for vardiya, kisi in gunun_plani(yeni, gun, kuyruk).get('assignments', {}).items() if kisi}
         if eski_atama != yeni_atama:
-            fark_sayisi += 1
+            farkli_gunler.append(gun)
             farkli_vardiyalar = sorted(vardiya for vardiya in set(eski_atama) | set(yeni_atama)
                                        if eski_atama.get(vardiya, 0) != yeni_atama.get(vardiya, 0))
             print(f"  {gun} {kuyruk}: eski {sum(eski_atama.values())} · yeni {sum(yeni_atama.values())} kişi · "
                   + ', '.join(f"{vardiya} {eski_atama.get(vardiya, 0)}→{yeni_atama.get(vardiya, 0)}"
                               for vardiya in farkli_vardiyalar[:5]))
-print("✓ atamada fark yok" if fark_sayisi == 0 else f"⚠ {fark_sayisi} gün-kuyrukta fark var")
+print("✓ atamada fark yok" if not farkli_gunler else f"⚠ {len(farkli_gunler)} gün-kuyrukta fark var")

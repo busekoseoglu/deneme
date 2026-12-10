@@ -1,911 +1,746 @@
 # =============================================================================
-# MODEL-1 — BÜTÜN SİSTEM TEK KOMUTLA
+# VERİ — modelin girdi tablolarını çeker ve kontrol eder
 # =============================================================================
-#   python main.py 2026 12
-#
-# AKIŞ
-#   1) veri.veriyi_cek            → çağrı tahmini, AHT, vardiya tabloları, önceki ayın planı
-#   2) ayarlari_hazirla           → config dosyası + bu koşunun değişiklikleri (aşağıda)
-#   3) AHT yükle + veri kontrolü  → eksik kolon / gün varsa durur
-#   4) önceki ay bilgileri        → devrik hafta + ayın 1'inin gece sarkanı
-#   5) pickle adı                 → aynı ayarla daha önce çözüldüyse dosyadan yüklenir
-#   6) aylik_cozum.ayi_coz        → ay haftalara bölünür, her hafta çözülür, pickle'a yazılır
-#   7) rapor                      → ekrana özet + Excel
-#
-# DOSYALAR — 12 dosyanın HEPSİ aynı klasörde olmalı (biri eksikse ImportError)
-#   01 main.py                                  bütün akış (bu dosya)
-#   02 config_unified_v3_12.py                  bütün ayarlar
-#   03 veri.py                                  veri çekme + kontrol
-#   04 aylik_cozum.py                           aylık akış (haftalara böl, çöz, kaydet)
-#   05 rapor.py                                 ekrana özet + Excel
-#   06 weekly_pipeline_unified_v3_12.py         haftalık model
-#   07 vardiya.py                               ┐
-#   08 veri_hazirlama.py                        │ haftalık modelin
-#   09 ihtiyac.py                               │ yardımcı dosyaları
-#   10 fazla_dagitim.py                         │
-#   11 ozet.py                                  ┘
-#   12 forecast_monthly_run_unified_v3_12.ipynb hücre hücre çalıştırmak için notebook
+#   · veriyi_cek(yil, ay)        : tabloları getirir (İÇİ BOŞ — sorgular buraya yazılacak)
+#   · veriyi_kontrol_et(...)     : tablolar modelin beklediği kolonlarla mı geldi?
+#                                  Hata → durur, uyarı → basar ve devam eder.
 # =============================================================================
 
-import copy                      # config kopyası
-import logging                   # model mesajları
-import sys                       # komut satırı argümanları
+import calendar                  # ayın gün sayısı
+import datetime as dt            # tarih
+import pandas as pd              # tablolar
 
-import aylik_cozum
-import rapor
-import veri
-from config_unified_v3_12 import CONFIG_UNIFIED, kuyruklar
-from weekly_pipeline_unified_v3_12 import aht_tablosunu_yukle
+from config_unified_v3_12 import kuyruklar
 
 
-def ayarlari_hazirla():
-    """Config dosyasının kopyası + BU KOŞUNUN değişiklikleri. Dosyanın kendisi değişmez.
+def veriyi_cek(yil, ay):
+    """Modelin dört girdi tablosunu getirir.
 
-    Okuma sırası: seçili mod bloğu > gün tipi > kuyruk > genel (config dosyasının başındaki açıklama).
-    Her değişiklik pickle adını (ayar izini) değiştirir → yeni koşu.
+    Dönüş: (df_forecast, df_aht, vardiya_tablolari, df_onceki)
+
+    df_forecast       : çağrı tahmini, 15 dk satırlar, geniş format
+                        kolonlar: config['genel']['forecast_cols'] içindeki tarih-saat ve tarih kolonu
+                                  + her kuyruğun çağrı kolonu (config[kuyruk]['forecast_col'], ör. KITLE_NOF_CALL)
+                                  + alt kuyrukların çağrı kolonları (<alt kuyruk>_NOF_CALL)
+                        çözülen ay + sonraki ayın ilk haftası olmalı (son hafta Pazar'a tamamlanır)
+    df_aht            : saat × alt kuyruk × ana kuyruk → weighted_avg_aht
+    vardiya_tablolari : {'kitle': df, 'kurumsal': df, 'gold': df, 'yatirim': df}
+                        kolonlar: config['genel']['shift_columns'] (shift · start · end · company)
+    df_onceki         : ÖNCEKİ ayın Model-2 planı, vardiya bazında toplu (yoksa None)
+                        kolonlar: working_date · line_based_main_group · vardiya ('09:00-18:00')
+                                  · kismi_flg (1 → PT) · kisi_sayisi
+                        devrik hafta ve ayın 1'inin gece sarkanı için kullanılır
     """
-    config = copy.deepcopy(CONFIG_UNIFIED)
-
-    # ---- ÖLÇÜ MODU ----
-    # 'kap' → denge hedefi Kap ihtiyacı (saatte 15 çağrı) · 'erlang' → Erlang × (1 + erlang_buffer)
-    # config['kitle']['olcu'] = 'erlang'
-    # config['kitle']['erlang_modu']['erlang_buffer'] = 0.05      # 0 = saf Erlang
-
-    # ---- OPERASYON GİRİŞLERİ ----
-    # config['kitle']['part_time_count'] = 19
-    # config['kitle']['outsource']['kisi'] = {
-    #     'hafta_1': 345, 'hafta_2': 345, 'hafta_3': 340, 'hafta_4': 340, 'hafta_5': 340}
-    # config['kitle']['kadro_inhouse'] = {
-    #     'hafta_1': 412, 'hafta_2': 413, 'hafta_3': 414, 'hafta_4': 420, 'hafta_5': 428, 'default': 420}
-
-    # ---- ÇÖZÜCÜ ----
-    # config['kitle']['gap_rel'] = 0.001
-    # config['genel']['time_limit'] = 900
-    return config
+    # ---- BURAYA veri çekme kodu yazılacak ----
+    df_forecast = None
+    df_aht = None
+    vardiya_tablolari = {}
+    df_onceki = None
+    return df_forecast, df_aht, vardiya_tablolari, df_onceki
 
 
-# Önceki ayın son akşamından ayın 1'ine sarkan OUTSOURCE gece vardiyaları.
-# df_onceki'de outsource yok → elle yazılır. Inhouse / PT YAZILMAZ (df_onceki'den otomatik gelir).
-# Yalnız gece yarısını aşan vardiyalar; satır: (başlangıç, bitiş, 'outsource', kişi)
-ELLE_GECE_VARDIYALARI = {
-    'kitle':    [],      # örn: ('19:00', '03:30', 'outsource', 14),
-    'kurumsal': [],
-    'gold':     [],
-    'yatirim':  [],
-}
+def veriyi_kontrol_et(df_forecast, vardiya_tablolari, df_onceki, config, yil, ay):
+    """Tablolar modelin beklediği kolonlarla mı geldi? Ekrana kontrol listesi basar.
+
+    AHT yüklendikten SONRA çağrılır (alt kuyruklar config['genel']['sub_queues']'dan okunur).
+    Hata varsa RuntimeError ile durur; uyarılar basılır ve devam edilir.
+    """
+    hatalar, uyarilar = [], []
+    if df_forecast is None:
+        raise RuntimeError("VERİ KONTROLÜ: df_forecast yok → veri.py veriyi_cek doldurulmadı mı?")
+    forecast_kolonlari = config['genel']['forecast_cols']
+    alt_kuyruk_tablosu = config['genel'].get('sub_queues') or {}
+
+    def alt_kuyruk_kolonu(alt_kuyruk):
+        """Alt kuyruğun çağrı kolonu (yarim_saatlik_cagri_tablosu ile AYNI arama sırası); yoksa None"""
+        adaylar = (f"{alt_kuyruk}_NOF_CALL", f"{alt_kuyruk}_nof_call", alt_kuyruk)
+        return next((kolon for kolon in adaylar if kolon in df_forecast.columns), None)
+
+    # ---- 1) df_forecast: tarih kolonları ----
+    print("── df_forecast ──")
+    for alan in ('datetime', 'date'):
+        if forecast_kolonlari[alan] in df_forecast.columns:
+            print(f"  ✓ {alan:<9} {forecast_kolonlari[alan]}")
+        else:
+            hatalar.append(f"df_forecast: {alan} kolonu '{forecast_kolonlari[alan]}' yok")
+
+    # ---- 2) df_forecast: her kuyruğun çağrı kolonu ----
+    for kuyruk in kuyruklar(config):
+        kolon = config[kuyruk].get('forecast_col', f"{kuyruk.upper()}_NOF_CALL")   # model ile AYNI kural
+        if kolon not in df_forecast.columns:
+            hatalar.append(f"{kuyruk}: df_forecast'te çağrı kolonu yok")
+            continue
+        cagrilar = pd.to_numeric(df_forecast[kolon], errors='coerce')
+        print(f"  ✓ {kuyruk:<9} {kolon:<22} toplam {cagrilar.sum():>11,.0f}   "
+              f"boş {int(cagrilar.isna().sum())}   negatif {int((cagrilar < 0).sum())}")
+        if cagrilar.isna().any() or (cagrilar < 0).any():
+            uyarilar.append(f"{kuyruk} ({kolon}): boş/negatif değer var")
+        if cagrilar.sum() == 0:
+            uyarilar.append(f"{kuyruk} ({kolon}): toplam 0")
+
+    # ---- 3) df_forecast: ayın bütün günleri var mı, her gün aynı sayıda satır mı? ----
+    if forecast_kolonlari['date'] in df_forecast.columns:
+        tarihler = pd.to_datetime(df_forecast[forecast_kolonlari['date']], dayfirst=True).dt.date
+        ayin_gun_sayisi = calendar.monthrange(yil, ay)[1]
+        bu_ayin_tarihleri = tarihler[tarihler.map(lambda tarih: (tarih.year, tarih.month) == (yil, ay))]
+        eksik_gunler = sorted(set(dt.date(yil, ay, gun) for gun in range(1, ayin_gun_sayisi + 1))
+                              - set(bu_ayin_tarihleri))
+        gunluk_satir_sayisi = bu_ayin_tarihleri.value_counts()
+        print(f"  ✓ {yil}/{ay:02d}: {bu_ayin_tarihleri.nunique()}/{ayin_gun_sayisi} gün, "
+              f"gün başına {gunluk_satir_sayisi.min()}–{gunluk_satir_sayisi.max()} satır")
+        if eksik_gunler:
+            hatalar.append(f"df_forecast: {len(eksik_gunler)} gün eksik ({eksik_gunler[0]} …)")
+        if gunluk_satir_sayisi.min() != gunluk_satir_sayisi.max():
+            uyarilar.append(f"df_forecast: günlerin satır sayısı farklı "
+                            f"({gunluk_satir_sayisi.min()}–{gunluk_satir_sayisi.max()}) → eksik saat olabilir")
+
+    # ---- 4) df_aht: her kuyruğun alt kuyrukları geldi mi, çağrı kolonları var mı? ----
+    print("── df_aht ──")
+    for kuyruk in kuyruklar(config):
+        veri_adi = config[kuyruk]['actual_name']
+        alt_kuyruklar = (alt_kuyruk_tablosu.get(kuyruk) or {}).get('queues', [])
+        print(f"  {'✓' if alt_kuyruklar else '⚠'} {kuyruk:<9} {veri_adi:<20} alt kuyruk: {', '.join(alt_kuyruklar) or '-'}")
+        if not alt_kuyruklar:
+            uyarilar.append(f"{kuyruk}: AHT yok ({veri_adi}) → default_aht")
+        # Çağrı kolonu olmayan alt kuyruk AHT ortalamasına giremez
+        for alt_kuyruk in alt_kuyruklar:
+            if alt_kuyruk_kolonu(alt_kuyruk) is None:
+                uyarilar.append(f"{kuyruk}/{alt_kuyruk}: df_forecast'te kolonu yok → AHT ağırlığına girmez")
+
+    # ---- 5) vardiya tabloları: her kuyruğun tablosu ve kolonları ----
+    print("── vardiya tabloları ──")
+    vardiya_kolonlari = config['genel']['shift_columns']
+    for kuyruk in kuyruklar(config):
+        tablo = vardiya_tablolari.get(kuyruk)
+        if tablo is None:
+            hatalar.append(f"vardiya_tablolari['{kuyruk}'] yok")
+            continue
+        eksik_kolonlar = [kolon for kolon in vardiya_kolonlari.values() if kolon not in tablo.columns]
+        if eksik_kolonlar:
+            hatalar.append(f"vardiya_tablolari['{kuyruk}']: kolon eksik {eksik_kolonlar}")
+            continue
+        print(f"  ✓ {kuyruk:<9} {len(tablo)} vardiya · {tablo[vardiya_kolonlari['company']].value_counts().to_dict()}")
+
+    # ---- 6) df_onceki: gruplar modeldeki kuyruklara eşleşiyor mu? ----
+    if df_onceki is not None and len(df_onceki):
+        print("── df_onceki ──")
+        bilinen_gruplar = {str(config[kuyruk]['actual_name']).lower(): kuyruk for kuyruk in kuyruklar(config)}
+        grup_satir_sayilari = df_onceki['line_based_main_group'].astype(str).str.strip().str.lower().value_counts()
+        for grup, satir_sayisi in grup_satir_sayilari.items():
+            eslesti = grup in bilinen_gruplar
+            print(f"  {'✓' if eslesti else '⚠'} {grup:<20} {satir_sayisi} satır"
+                  + ('' if eslesti else '  → modelde karşılığı yok, okunmaz'))
+
+    # ---- 7) inhouse kadro (bilgi için) ----
+    print("── kadro (inhouse) ──")
+    for kuyruk in kuyruklar(config):
+        print(f"  {kuyruk:<9} {config[kuyruk].get('kadro_inhouse', '— YOK')}")
+
+    # ---- sonuç ----
+    for uyari in uyarilar:
+        print(f"  ⚠ {uyari}")
+    if hatalar:
+        raise RuntimeError("VERİ KONTROLÜ:\n  - " + "\n  - ".join(hatalar))
+    print(f"✓ veri kontrolü tamam ({len(uyarilar)} uyarı)")
 
 
-def devrik_metni(devrik):
-    """Excel koşu kartı için: 'kitle: 2026-12-02..2026-12-05 ← 2026-11-30 (412 kişi); …' ya da 'yok'"""
-    if not devrik:
-        return 'yok'
-    return '; '.join(f"{kuyruk}: {bilgi['gunler'][0]}..{bilgi['gunler'][-1]} ← {bilgi['kaynak_gun']} "
-                     f"({sum(bilgi['vardiya'].values())} kişi)" for kuyruk, bilgi in devrik.items())
 
 
-def calistir(yil, ay):
-    """Bütün akış. Dönüş: (bu ayın sonucu, yardımcı günlerin sonucu, Excel dosya adı)"""
-    # 1) veri
-    df_forecast, df_aht, vardiya_tablolari, df_onceki = veri.veriyi_cek(yil, ay)
 
-    # 2) ayarlar
-    config = ayarlari_hazirla()
-    kuyruk_listesi = tuple(kuyruklar(config))
 
-    # 3) AHT yükle (alt kuyruk AHT tabloları config'e girer) + veri kontrolü
-    config['genel']['sub_queues'] = aht_tablosunu_yukle(df_aht, config=config)
-    veri.veriyi_kontrol_et(df_forecast, vardiya_tablolari, df_onceki, config, yil, ay)
+# =============================================================================
+# AYLIK ÇÖZÜM — bir ayı haftalara bölüp her haftayı haftayi_coz ile çözer
+# =============================================================================
+# Model haftalık çözülür (weekly_pipeline_unified_v3_12.haftayi_coz). Bu dosya bir
+# ayı haftalara böler ve haftalar arasındaki bağlantıları kurar:
+#   · ayın son haftası 7 günden kısaysa sonraki ayın günleriyle Pazar'a tamamlanır
+#   · önceki ayın son gecesinden ayın 1'ine sarkan kişiler verilir
+#   · bir haftanın Pazar'ından ertesi Pazartesi'ye sarkan kişiler aktarılır
+#   · haftanın son günü ertesi günün gecesini görür (ertesi güne bakış)
+#   · ay Salı-Cuma başlıyorsa ilk hafta inhouse önceki ayın dağılımıyla devam eder (devrik)
+#   · tahmin tamponu uygulanır
+# Ayrıca: sonucun pickle'a kaydedilmesi / pickle'dan yüklenmesi ve pickle adı.
+#
+# ANA FONKSİYONLAR
+#   onceki_ay_bilgileri(...)  → devrik hafta + önceki ayın gece sarkanı
+#   pickle_adi(...)           → m1_<yıl>_<ay>_<ayar izi>.pkl
+#   ayi_coz(...)              → {gün: {kuyruk: sonuç}}
+#   sonucu_kaydet / sonucu_yukle
+# =============================================================================
 
-    # 4) önceki ayın devrik haftası + ayın 1'inin gece sarkanı
-    devrik, gece_vardiyalari, onceki_ay_son_gun = aylik_cozum.onceki_ay_bilgileri(
-        df_onceki, yil, ay, config, elle_gece_vardiyalari=ELLE_GECE_VARDIYALARI)
+import calendar                  # ayın günlerini saymak için
+import copy                      # sözlüklerin kopyasını almak için
+import datetime as dt            # tarih işlemleri
+import hashlib                   # ayar izi (kısa kod) üretmek için
+import os                        # dosya var mı kontrolü
+import pickle                    # sonucu dosyaya yazmak / okumak için
+import re                        # vardiya metnini ('08:00-17:00') çözmek için
+import pandas as pd              # tablo (DataFrame) işlemleri
 
-    # 5) pickle adı: aynı ayarla daha önce çözüldüyse dosyadan yükle
-    pickle_dosyasi = aylik_cozum.pickle_adi(yil, ay, config, devrik, gece_vardiyalari)
-    print(f"pickle dosyası: {pickle_dosyasi}")
-    kayitli = aylik_cozum.sonucu_yukle(pickle_dosyasi)
+from config_unified_v3_12 import CONFIG_UNIFIED, gun_tipi, kuyruklar
+from weekly_pipeline_unified_v3_12 import (haftayi_coz, gunluk_kisi_ihtiyaci, yarim_saatlik_cagri_tablosu,
+                                           ayin_kacinci_haftasi, ozeti_yazdir, GUN_ADLARI)
 
-    # 6) çöz ve kaydet (dosya yoksa)
-    if kayitli is None:
-        sonuc = aylik_cozum.ayi_coz(yil, ay, df_forecast, vardiya_tablolari, config=config,
-                                    kuyruk_listesi=kuyruk_listesi, onceki_ay_son_gun=onceki_ay_son_gun,
-                                    verbose=True, devrik=devrik)
-        kayitli = aylik_cozum.sonucu_kaydet(sonuc, yil, ay, pickle_dosyasi)
-    ayin_sonucu, yardimci_gunler = kayitli
 
-    # 7) rapor: her kuyruk ekrana, sonra Excel (yardımcı günler Excel'de görünür, pickle'da ayrı)
+# =============================================================================
+# HAFTALAR VE SARKANLAR
+# =============================================================================
+
+def ayin_haftalari(yil, ay):
+    """Ayın günlerini haftalara böler → [(hafta no, [gün, ...]), ...]
+
+    ayin_kacinci_haftasi ile AYNI bölümleme: Pazartesi başlar, ay sınırını geçmez.
+    İlk hafta 7 günden kısa olabilir. Son hafta ise sonraki ayın günleriyle Pazar'a
+    kadar tamamlanır (2026-12-07): tek günlük bir hafta (ör. 30 Kasım Pazartesi)
+    Pzt-Cum ortak vardiya kuralı olmadan çözülüp 15:00'i boşaltıyordu. Bu yardımcı
+    günler bu ayın son haftasının kadrosuyla çözülür (ayi_coz).
+    """
+    # Ayın bütün günleri (takvim önceki/sonraki ayın günlerini de verir, onlar atılır)
+    ayin_gunleri = [gun for gun in calendar.Calendar().itermonthdates(yil, ay) if gun.month == ay]
+    haftaya_gore = {}
+    for gun in ayin_gunleri:
+        tarih = gun.strftime('%Y-%m-%d')
+        haftaya_gore.setdefault(ayin_kacinci_haftasi(tarih), []).append(tarih)
+    haftalar = [(hafta_no, sorted(haftaya_gore[hafta_no])) for hafta_no in sorted(haftaya_gore)]
+    # Son haftayı Pazar'a kadar sonraki ayın günleriyle tamamla
+    son_hafta_no, son_hafta_gunleri = haftalar[-1]
+    son_gun = dt.date.fromisoformat(son_hafta_gunleri[-1])
+    eklenecek_gunler = [(son_gun + dt.timedelta(days=fark)).isoformat()
+                        for fark in range(1, 7 - son_gun.weekday())]   # weekday(): Pzt=0 … Pzr=6
+    haftalar[-1] = (son_hafta_no, son_hafta_gunleri + eklenecek_gunler)
+    return haftalar
+
+
+def haftanin_son_gununden_sarkanlar(gunluk_plan, gunler):
+    """Haftanın SON gününün ertesi güne taşan kadrosu → {slot: kişi}
+
+    gunluk_plan: haftayi_coz'un döndürdüğü info_per_day
+    """
+    if not gunluk_plan or not gunler:
+        return {}
+    son_gunun_plani = gunluk_plan.get(gunler[-1]) or {}
+    kapsama = son_gunun_plani.get('shift_coverage', {}) or {}
+    atama = son_gunun_plani.get('assignments', {}) or {}
+    sarkanlar = {}
+    # Kişisi olan her vardiyanın ertesi güne düşen slotlarına kişileri yaz
+    for vardiya, kisi in atama.items():
+        if kisi <= 0 or vardiya not in kapsama:
+            continue
+        for slot in kapsama[vardiya].get('slots_d1', []):
+            sarkanlar[slot] = sarkanlar.get(slot, 0) + int(kisi)
+    return sarkanlar
+
+
+def gunun_sonucundan_sarkanlar(gun_sonucu, queue):
+    """Bir günün sonucundan (sonuc[gün]) bir kuyruğun ertesi güne sarkan kişileri → {slot: kişi}
+
+    Önceki ayın son günü için kullanılır (gece_sarkan_gunu çıktısı ya da önceki ayın pickle'ı).
+    """
+    kuyrugun_sonucu = (gun_sonucu or {}).get(queue) or {}
+    plan = kuyrugun_sonucu.get('mip_info', {}) or {}
+    kapsama = plan.get('shift_coverage', {}) or {}
+    atama = plan.get('assignments', {}) or {}
+    sarkanlar = {}
+    for vardiya, bilgi in kapsama.items():
+        kisi = int(atama.get(vardiya, 0) or 0)
+        if kisi <= 0:
+            continue
+        ertesi_gun_slotlari = bilgi.get('slots_d1')
+        # Eski pickle'larda 'slots_d1' yoksa: başlangıçtan önceki slotlar ertesi güne aittir
+        if ertesi_gun_slotlari is None:
+            baslangic = str(bilgi.get('start'))[:5]
+            try:
+                duzeltilmis_baslangic = f"{int(baslangic[:2]) % 24:02d}:{baslangic[3:5]}"
+            except Exception:
+                continue                               # saati okunamayan vardiya atlanır
+            ertesi_gun_slotlari = [slot for slot in (bilgi.get('slots') or []) if slot < duzeltilmis_baslangic]
+        for slot in ertesi_gun_slotlari:
+            sarkanlar[slot] = sarkanlar.get(slot, 0) + kisi
+    return sarkanlar
+
+
+# =============================================================================
+# ÖNCEKİ AYIN PLANI: devrik hafta ve gece sarkanı
+# =============================================================================
+
+def onceki_ay_planini_oku(df_onceki, kaynak_gun, config, kuyruk_listesi):
+    """Önceki ayın Model-2 planından bir günün çalışan satırları.
+
+    df_onceki kolonları: working_date · line_based_main_group · vardiya · kismi_flg · kisi_sayisi
+    Dönen tabloya dört kolon eklenir:
+      model_kuyrugu          → modeldeki kuyruk adı ('gold' …)
+      model_vardiya_saatleri → ('08:00', '17:00'); saat olmayan değerler (off/izin) atılır
+      model_kisi             → kişi sayısı
+      model_part_time        → part-time mı
+    """
+    tablo = df_onceki.copy()
+    # Kolon adları büyük/küçük harf ve boşluk farkı olmadan bulunur
+    kucuk_harfli_ad = {kolon.strip().lower(): kolon for kolon in tablo.columns}
+    for gereken in ('working_date', 'line_based_main_group', 'vardiya', 'kismi_flg', 'kisi_sayisi'):
+        if gereken not in kucuk_harfli_ad:
+            raise ValueError(f"df_onceki'de '{gereken}' kolonu yok (var: {list(tablo.columns)})")
+    tablo = tablo.rename(columns={asil_ad: kucuk_ad for kucuk_ad, asil_ad in kucuk_harfli_ad.items()})
+    # Yalnız istenen gün
+    tablo['working_date'] = pd.to_datetime(tablo['working_date'], errors='coerce').dt.strftime('%Y-%m-%d')
+    tablo = tablo[tablo['working_date'] == kaynak_gun].copy()
+    # Grup adı → kuyruk ('gold_cagrilar' → 'gold'; kuyruk adının kendisi de kabul edilir)
+    grup_adindan_kuyruga = {}
     for kuyruk in kuyruk_listesi:
-        rapor.ekrana_yazdir(kuyruk, ayin_sonucu, yil, ay)
-    excel_dosyasi = pickle_dosyasi.replace('m1_', 'vardiya_plani_', 1).replace('.pkl', '.xlsx')
-    rapor.excel_yaz({**ayin_sonucu, **yardimci_gunler}, yil, ay, config, kuyruk_listesi=kuyruk_listesi,
-                    dosya_adi=excel_dosyasi, df_forecast=df_forecast,
-                    kosu={'pickle': pickle_dosyasi,
-                          'tahmin_buffer': aylik_cozum.tahmin_tamponu_metni(config),
-                          'onceki_ay_son_gun': onceki_ay_son_gun is not None,
-                          'devrik': devrik_metni(devrik)})
-    return ayin_sonucu, yardimci_gunler, excel_dosyasi
-
-
-if __name__ == '__main__':
-    # Model mesajları ekrana (canlıda logging.WARNING → yalnız uyarı ve hata)
-    logging.basicConfig(level=logging.INFO, format='%(message)s', stream=sys.stdout, force=True)
-    if len(sys.argv) != 3:
-        sys.exit("kullanım: python main.py <yıl> <ay>   (ör. python main.py 2026 12)")
-    calistir(int(sys.argv[1]), int(sys.argv[2]))
-
-
-
-
-
-
-
-
-# =============================================================================
-# MODEL-1 CONFIG — v3_12 (kuyruk bazlı yapı)
-# =============================================================================
-# DÜZEN
-#   CONFIG['genel']     → bütün kuyruklara ortak ayarlar (VARSAYILAN)
-#   CONFIG['kitle'], ['kurumsal'], ['gold'], ['yatirim']
-#                       → her kuyruğun BÜTÜN ayarları kendi bölümünde, aynı sırayla:
-#                         1 kimlik · 2 ölçü modu ve denge · 3 kadro · 4 gece · 5 cezalar
-#                         6 fazla dağıtım · 7 çözücü · 8 gün tipleri
-#   Ayar adları İngilizce; yanlarında Türkçe anlamı yazılı. Geçmiş notlar: CONFIG_NOTLARI.md
-#
-# AYAR NEREDEN OKUNUR (öncelik sırası)
-#   seçili mod bloğu  >  gün tipi bloğu  >  kuyruk bölümü  >  genel
-#   Bir ayar daha öndeki yerde yazılıysa arkadakini EZER. Örnek: genelde gap_rel 0.03,
-#   gold'da gap_rel 0.001 → gold 0.001 kullanır, yazmayan kuyruk 0.03.
-#   DİKKAT: ezme ANAHTAR düzeyinde. Bir sözlük yazılırsa arkadakinin o sözlüğünün
-#   TAMAMININ yerine geçer, içi birleştirilmez.
-#
-# ÖLÇÜ MODU (her kuyrukta 'olcu') — "Senaryo C", 2026-12-09
-#   Her yarım saatte sahadaki kişi bir hedef K ile karşılaştırılır; sapma kademeli
-#   cezalanır ('denge'). Fazla kadro dağıtıcısı da aynı K'ya bakar ('kap_dengeli').
-#   Mod yalnız K'nın nasıl hesaplandığını seçer:
-#     'kap'    → K = Kap ihtiyacı: çağrı ÷ (saatte 15 çağrı ÷ 2 × (1 − kayıp))
-#     'erlang' → K = Erlang ihtiyacı × (1 + erlang_buffer)   [1 kişi saatte 15 çağrı yok]
-#   İstisnalar (her iki modda aynı):
-#     · ana kapsama kuralı (her yarım saatte ihtiyaç, eksik 50.000) her zaman ERLANG
-#     · gece (denge.gece_saat) K = Kap; gold/kurumsal gece ihtiyacı da Kap ('gece' bloğu)
-#   Mod bloğu (kap_modu / erlang_modu): yalnız o mod seçiliyken okunur; iki modda farklı
-#   olması gereken ayar oraya yazılır (kitle yayma: Kap 500 / Erlang 0; Erlang'da rr_penalty kapalı).
-#
-# NOTEBOOK'TA DEĞİŞTİRME (HÜCRE 3):
-#   CONFIG['kitle']['olcu'] = 'erlang'
-#   CONFIG['kitle']['erlang_modu']['erlang_buffer'] = 0.05
-#   CONFIG['gold']['kadro_inhouse']['hafta_3'] = 88
-#   CONFIG['genel']['kapsama_gece'] = 5000.0
-#
-# =============================================================================
-# CEZA MERDİVENİ — model toplam cezayı küçültür; üstteki kural alttakinden önce korunur
-# =============================================================================
-#   200.000  gold 00:00 vardiyası tam 1 kişiden sapma (kişi-gün)        gold.gece.sabit_kisi
-#   200.000  hafta sonu outsource oranı bant dışı (kitle)               kitle.outsource.oran_sapma_cezasi
-#   100.000  günlük eksik oranı %2'yi aşan kısım (ek ceza)               genel.rr_gun_dengesi
-#    50.000  gündüz eksik kişi (kişi-yarım saat)                         genel.kapsama_hafta_ici / _hafta_sonu
-#    50.000  günlük eksik oranı %1'i aşan kısım (ek ceza)                genel.rr_gun_dengesi
-#    20.000  gold gece başı (00:00-03:30) eksik kişi                     gold.gece.bas_kapsama
-#     3.000  gece (00:00-07:00) eksik kişi                               genel.kapsama_gece
-#     3.000  açılan vardiya: kitle outsource, gold h.sonu inhouse       <kuyruk>.vardiya_acma
-#     2.000  part-time haftalık hedef sapması                            genel.pt_hedef_sapma
-#     1.500  denge son kademe / gece fazla kişi                          <kuyruk>.denge
-#       500  kitle: yayma (Kap modu), outsource bütçe sapması, denge eksik orta kademe
-#       200  denge orta kademe; kurumsal açılan vardiya
-#        50  yatırım açılan vardiya
-#        10  denge ilk kademe (K'dan %2'ye kadar sapma)
-#       2-5  Erlang fazlası (rr_penalty; Erlang modunda kapalı), inhouse/outsource dengesi (kitle)
-#         1  kişi maliyeti (başlangıç saati çarpanıyla: gold 07:00 ×400)
-# =============================================================================
-
-import copy
-
-GUN_TIPLERI = ('hafta_ici', 'cumartesi', 'pazar')
-KUYRUKLAR = ('kitle', 'kurumsal', 'gold', 'yatirim')
-
-
-CONFIG_UNIFIED = {
-
-    # #########################################################################
-    # GENEL — bütün kuyruklara ortak (kuyruk aynı anahtarı yazarsa ezilir)
-    # #########################################################################
-    'genel': {
-
-        # ---- VERİ: tablolardaki kolon adları ----
-        'forecast_cols': {
-            'datetime': 'model_data_date',      # tahmin tablosunda tarih-saat kolonu
-            'date': 'truncddate',               # tahmin tablosunda gün kolonu
-        },
-        'shift_columns': {'shift': 'shift', 'start': 'start', 'end': 'end', 'company': 'company'},   # vardiya tablosu
-        'company': {                            # vardiya tablosundaki şirket değerleri
-            'inhouse': {'shift_value': 'inhouse'},
-            'outsource': {'shift_value': 'outsource'},
-        },
-        'default_aht': 150,                     # AHT verisi hiç yoksa kullanılacak süre (sn)
-        'sub_queues': {},                       # alt kuyruk AHT'leri — notebook HÜCRE 4 doldurur, elle yazılmaz
-
-        # ---- İHTİYAÇ HESABI ----
-        'target_asa': 30,                       # Erlang: her çağrı en geç 30 sn içinde açılsın
-        'interval_minutes': 30,                 # Erlang: dilim uzunluğu (dk)
-        'cagri_adedi': {'default': 15},         # Kap: 1 kişi saatte kaç çağrı açar (saat bazlı da yazılabilir)
-        'rapor_etkisi': {'default': 0.0},       # Kap: rapor/eğitim kaybı oranı
-        # Gece tabanı: 00:00-08:00 arası her yarım saatte ihtiyaç en az 'kisi' (çağrı olmasa da hat açık)
-        'ihtiyac_taban': {'saat': ('00:00', '08:00'), 'kisi': 1},
-
-        # ---- EKSİK KİŞİ CEZALARI (kişi-yarım saat başına) ----
-        'kapsama_hafta_ici': 50000.0,           # gündüz, hafta içi
-        'kapsama_hafta_sonu': 50000.0,          # gündüz, cumartesi-pazar
-        'kapsama_gece': 3000.0,                 # gece (aşağıdaki saatlerde; gündüzden ucuz → gece için
-                                                #   sabaha kadar boşta kalacak kişi yazılmasın)
-        'kapsama_gece_saat': ('00:00', '07:00'),   # [başlangıç, bitiş)
-        # Günlük eksik dengesi: günün eksik oranı (Σ eksik ÷ Σ ihtiyaç) eşikleri aştıkça,
-        # aşan kısma o günün kapsama cezası × çarpan kadar EK ceza → eksik tek güne yığılmasın
-        'rr_gun_dengesi': {'enabled': True, 'esikler': [0.01, 0.02], 'carpanlar': [1.0, 2.0]},
-
-        # ---- DİĞER CEZALAR ----
-        'pt_hedef_sapma': 2000.0,               # part-time haftalık kişi-gün hedefinden sapma (kişi-gün)
-        'yayma_gruplari': ('inhouse',),         # yayma cezası hangi gruplara: 'inhouse' / 'outsource' / 'pt'
-
-        # ---- PART-TIME (kişi sayısı kuyrukta: part_time_count) ----
-        'part_time': {
-            'enabled': True,
-            'shifts': ['09:00-13:00', '10:00-14:00', '11:00-15:00', '12:00-16:00', '13:00-17:00',
-                       '19:00-23:00', '20:00-00:00'],       # PT vardiya saatleri (her gün aynı)
-            'hafta_gun': 5,                     # bir PT haftada kaç gün çalışır
-            'hafta_sonu_tam': True,             # True → hafta sonu bütün PT'ler çalışır
-            'min_per_shift': 0,                 # PT vardiyasında en az kişi (0 = eşik yok)
-        },
-
-        # ---- HAFTA DÜZENİ ----
-        'inhouse_mod': 'sabit',                 # 'sabit' → hafta içi inhouse Pzt-Cum her gün aynı kişi
-                                                # 'gunluk' → vardiyalar aynı, kişi günden güne değişir
-        'inhouse_surplus': True,                # yalnız 'gunluk' modda: kalan kadro dağıtılsın mı
-        'sarkan_devret': True,                  # Pazar'dan Pazartesi'ye sarkan gece kadrosu sonraki haftaya aktarılır
-        'ertesi_gun_bakis': True,               # haftanın son günü ertesi günün gecesini de görür
-
-        # ---- FAZLA KADRO DAĞITIMI (MIP'ten sonra, yalnız hafta içi) ----
-        'surplus': {
-            'enabled': True,                    # kapalıysa MIP'in bulduğu "en az kişi" planı olduğu gibi kalır
-            'method': 'rr_first',               # outsource / PT eklemesinde: önce açık slotları kapat, sonra eşit böl
-            'outsource_enabled': True,          # outsource da dağıtılsın (yalnız outsource.gunluk_esit True ise çalışır)
-            'part_time_enabled': True,          # PT hedefi hafta içi günlere eşit dağıtılsın
-            'pt_gun_tol': 0,                    # günlük PT tavanına esneklik (0 = sert tavan; ölçüldü, en iyisi)
-            'fallback_all': True,               # pencerelerde aday yoksa bütün vardiyalara dağıt
-        },
-        # Kuyrukta 'surplus_windows' yazılmamışsa kullanılacak saat pencereleri
-        'surplus_windows': [
-            {'name': 'sabah',     'start': '08:00', 'end': '08:30', 'ratio': 0.2, 'grup': 'sabah'},
-            {'name': 'gec_sabah', 'start': '09:30', 'end': '10:30', 'ratio': 0.5, 'grup': 'sabah'},
-            {'name': 'aksam',     'start': '15:00', 'end': '19:00', 'ratio': 0.3},
-        ],
-        # Kuyrukta gün tipi için 'time_cost' yazılmamışsa kullanılacak başlangıç saati çarpanları
-        'time_cost_default': {
-            'hafta_ici': {'inhouse': {'07:00': 3.0, '07:30': 2.0}},
-            'cumartesi': {'inhouse': {'07:00': 15.0, '07:30': 10.0}},
-            'pazar':     {'inhouse': {'07:00': 15.0, '07:30': 10.0}},
-        },
-
-        # ---- ÇÖZÜCÜ ----
-        'time_limit': 300,                      # bir hafta için en fazla süre (sn); dolarsa bulunan çözüm kabul
-        'gap_rel': 0.03,                        # en iyi çözüme bu kadar yaklaşınca dur (%3)
-        'msg': 0,                               # 0 → çözücü ekrana yazmasın
-    },
-
-    # #########################################################################
-    # KİTLE
-    # #########################################################################
-    'kitle': {
-
-        # ---- 1) KİMLİK ----
-        'actual_name': 'kitle_cagrilar',        # AHT tablosundaki grup adı
-        'forecast_col': 'kitle_nof_call',       # tahmin tablosundaki çağrı kolonu
-        'companies': ['inhouse', 'outsource'],  # banka çalışanı + dış firma
-
-        # ---- 2) ÖLÇÜ MODU VE DENGE ----
-        # Fazla/eksik kişiyi kademeli 'denge' cezası yönetir. Hedef K'yı mod seçer:
-        #   'kap'    → K = Kap ihtiyacı (1 kişi saatte 15 çağrı, kapasite kaybı düşülmüş)
-        #   'erlang' → K = Erlang ihtiyacı × (1 + erlang_buffer)
-        # Gece (denge.gece_saat içindeki slotlar) her iki modda Kap. Ana kapsama kuralı her iki modda Erlang.
-        'olcu': 'kap',
-        'denge': {
-            'enabled': True,
-            # (sapma oranı sınırı, ceza) kişi-yarım saat başına; None = sınırsız son kademe
-            'alt': [(0.02, 10.0), (0.10, 500.0), (None, 1500.0)],    # K'nın altında kalma (eksik)
-            'ust': [(0.02, 10.0), (0.20, 200.0), (None, 1500.0)],    # K'nın üstüne çıkma (fazla)
-            'gece_saat': ('00:00', '07:00'),
-            'gece_ust': 1500.0,                 # gece fazla kişi ilk kişiden itibaren bu ceza
-            'mip_inhouse_tam': False,           # True → kadronun tamamını MIP yerleştirir (denendi, kapalı)
-            # Gün + saat kuralları: o pencerede kademe cezaları çarpılır
-            'kurallar': [
-                {'gunler': ('hafta_ici',), 'start': '11:00', 'end': '14:00', 'alt_carpan': 3.0},   # öğlen eksiği ×3
-                {'gunler': ('hafta_ici',), 'start': '17:00', 'end': '19:00', 'alt_carpan': 2.0},
-                {'gunler': ('hafta_ici',), 'start': '19:00', 'end': '23:00', 'alt_carpan': 0.5},   # akşam eksiği ucuz
-                {'gunler': ('hafta_ici',), 'start': '07:00', 'end': '09:00', 'ust_carpan': 3.0},   # sabah fazlası ×3
-                {'gunler': ('cumartesi', 'pazar'), 'start': '09:00', 'end': '16:00', 'alt_carpan': 3.0},
-                {'gunler': ('cumartesi', 'pazar'), 'start': '19:00', 'end': '23:00', 'alt_carpan': 0.5},
-            ],
-        },
-        'surplus_yontem': 'kap_dengeli',        # fazla inhouse, denge hedefine (K) göre en işe yarayan vardiyaya
-        'kap_modu': {
-            'yayma': 500.0,                     # en kalabalık vardiyaya ceza → kişiler vardiyalara yayılsın
-        },
-        'erlang_modu': {
-            'erlang_buffer': 0.0,               # K = Erlang × (1 + buffer). 0 = saf Erlang; öneri 0,05-0,10, denemeyle
-            'rr_penalty': {'enabled': False},   # Erlang modunda fazlayı denge frenliyor (bütün gün tiplerinde kapalı)
-            'yayma': 0.0,                       # Kasım B denemesindeki değer; Senaryo C'de 0 / 500 karşılaştırılacak
-        },
-
-        # ---- 3) KADRO ----
-        # inhouse: hafta içi bir günde en fazla kişi. Sıra: tarih ('2026-12-15') > 'hafta_N' > 'default'
-        'kadro_inhouse': {
-            'hafta_2': 403, 'hafta_3': 400, 'hafta_4': 392, 'hafta_5': 399, 'hafta_6': 406,
-            'default': 400,
-        },
-        'part_time_count': 19,
-        'outsource': {
-            # Firmaların verdiği kişi (hafta bazlı). İki iş görür:
-            #   günlük tavan: bir günde en fazla bu kadar outsource
-            #   haftalık kişi-gün bütçesi: kişi × gün × (1 − off_orani)
-            'kisi': {
-                'hafta_1': 435, 'hafta_2': 450, 'hafta_3': 468, 'hafta_4': 485, 'hafta_5': 501,
-                'hafta_6': 501, 'default': 470,
-            },
-            'off_orani': 0.2,                   # ayda 6 gün off → %20
-            'esitlik': True,                    # True → bütçe hedef (tamamı kullanılır), False → yalnız tavan
-            'adam_gun_sapma_cezasi': 500.0,     # bütçeden sapma (kişi-gün)
-            'ortak_set': True,                  # hafta içi outsource aynı vardiya setiyle çalışır
-            'gunluk_esit': False,               # False → bütçeyi MIP günlere ihtiyaca göre böler
-            # Hafta sonu outsource oranı: outsource ÷ (inhouse + PT + outsource) bu bantta kalsın
-            'oran_bandi': {'min': 0.60, 'max': 0.70},
-            'oran_sapma_cezasi': 200000.0,      # bant dışı (kişi); çok yüksek = pratikte kesin kural
-        },
-        # Alt kuyruk minimumları: bu alt kuyrukların çağrısı yalnız o şirket tipine düşer
-        'inhouse_only_subqueues': [
-            {'sub_queue': 'retention_line', 'min_ratio': 1.0},
-            {'sub_queue': 'karttemelbankaclik', 'min_ratio': 0.2, 'hours': {'start': '08:00', 'end': '00:00'}},
-        ],
-        'outsource_only_subqueues': [
-            {'sub_queue': 'kayipcalintisupheli', 'min_ratio': 1.0},
-        ],
-        # Tahmin tamponu: çağrı × (1 + oran), MIP'ten önce. Cumartesi gerçek çağrı tahminin üstünde.
-        'tahmin_buffer': [
-            {'gunler': ('cumartesi',), 'start': '13:00', 'end': '17:00', 'oran': 0.12},
-            {'gunler': ('cumartesi',), 'start': '10:00', 'end': '13:00', 'oran': 0.15},
-        ],
-
-        # ---- 4) GECE ---- (kitle'de gece özel kuralı yok; genel gece cezası geçerli)
-
-        # ---- 5) CEZALAR ----
-        'vardiya_acma': {                       # açılan her vardiya-gün için sabit ceza
-            'hafta_ici': {'outsource': 3000.0},
-            'hafta_sonu': {'outsource': 3000.0},
-        },
-        # yayma → mod bloklarında (Kap: 500, Erlang: 0)
-
-        # ---- 6) FAZLA DAĞITIM ----
-        'surplus_only_assigned': False,         # False → MIP'in açmadığı vardiyalara da eklenebilir
-        'surplus_windows': [                    # başlangıç saati aralığı ve kadronun payı
-            {'name': 'sabah',     'start': '08:00', 'end': '08:30', 'ratio': 0.2, 'grup': 'sabah'},
-            {'name': 'gec_sabah', 'start': '09:30', 'end': '10:30', 'ratio': 0.5, 'grup': 'sabah'},
-            {'name': 'aksam',     'start': '15:00', 'end': '15:00', 'ratio': 0.3},
-        ],
-
-        # ---- 7) ÇÖZÜCÜ ----
-        'gap_rel': 0.01,
-
-        # ---- 8) GÜN TİPLERİ ----
-        # shrinkage      : Erlang mola payı, saat → oran
-        # kapasite_kaybi : Kap ölçüsündeki kayıp, saat → oran
-        # min_per_shift  : açılan vardiyada en az kişi; overrides: o saatte başlayana istisna
-        # cost_*         : kişi maliyeti; time_cost: başlangıç saati çarpanı
-        # rr_penalty     : Erlang ihtiyacının üstündeki her kişiye küçük ceza (yoğun saatte peak_penalty)
-        # balance_penalty: hafta içi sabah pencerelerinde inhouse ile outsource farkına ceza
-        'gun_tipleri': {
-            'hafta_ici': {
-                'shrinkage': {
-                    0: 0.0, 1: 0.0, 2: 0.0, 3: 0.0, 4: 0.0, 5: 0.0, 6: 0.0, 7: 0.0, 8: 0.0,
-                    9: 0.18, 10: 0.05, 11: 0.08, 12: 0.21, 13: 0.19, 14: 0.07, 15: 0.18,
-                    16: 0.22, 17: 0.18, 18: 0.1, 19: 0.08, 20: 0.05, 21: 0.15, 22: 0.17,
-                    23: 0.08, 'default': 0.0,
-                },
-                'kapasite_kaybi': {
-                    0: 0.0, 1: 0.0, 2: 0.0, 3: 0.0, 4: 0.0, 5: 0.0, 6: 0.0, 7: 0.0, 8: 0.0,
-                    9: 0.18, 10: 0.05, 11: 0.08, 12: 0.21, 13: 0.19, 14: 0.07, 15: 0.18,
-                    16: 0.22, 17: 0.18, 18: 0.1, 19: 0.08, 20: 0.05, 21: 0.15, 22: 0.17,
-                    23: 0.08, 'default': 0.08,
-                },
-                'min_per_shift': 13,
-                'min_per_shift_overrides': {'00:00': 0},
-                'cost_inhouse': 1.0,
-                'cost_outsource': 1.0,
-                'time_cost': {'inhouse': {'07:00': 100.0, '07:30': 50.0}},   # sabah outsource seçilsin
-                'rr_penalty': {'enabled': True, 'penalty_per_person': 2.0, 'peak_exempt': True,
-                               'peak_penalty': 4.0, 'peak_threshold': 0.85},
-                'balance_penalty': {'enabled': True, 'penalty_per_diff': 2.0, 'windows': [
-                    {'name': 'sabah', 'start': '07:00', 'end': '08:59', 'penalty': 3.0},
-                    {'name': 'sabah_gec', 'start': '09:00', 'end': '10:59', 'penalty': 5.0},
-                ]},
-            },
-            'cumartesi': {
-                'shrinkage': {
-                    0: 0.06, 1: 0.06, 2: 0.06, 3: 0.06, 4: 0.06, 5: 0.06, 6: 0.06, 7: 0.06,
-                    8: 0.06, 9: 0.21, 10: 0.14, 11: 0.13, 12: 0.15, 13: 0.22, 14: 0.19,
-                    15: 0.24, 16: 0.27, 17: 0.24, 18: 0.18, 19: 0.14, 20: 0.17, 21: 0.13,
-                    22: 0.16, 23: 0.13, 'default': 0.05,
-                },
-                'kapasite_kaybi': {
-                    0: 0.0, 1: 0.0, 2: 0.0, 3: 0.0, 4: 0.0, 5: 0.0, 6: 0.0, 7: 0.0, 8: 0.0,
-                    9: 0.16, 10: 0.08, 11: 0.07, 12: 0.09, 13: 0.16, 14: 0.13, 15: 0.19,
-                    16: 0.21, 17: 0.18, 18: 0.12, 19: 0.09, 20: 0.12, 21: 0.07, 22: 0.1,
-                    23: 0.08, 'default': 0.08,
-                },
-                'min_per_shift': 5,
-                'cost_inhouse': 1.0,
-                'cost_outsource': 1.0,
-                'time_cost': {
-                    'inhouse': {'07:00': 15, '07:30': 10, '08:00': 1.3, '08:30': 1.3},
-                    'outsource': {'07:00': 1.4, '07:30': 1.4, '08:00': 1.3, '08:30': 1.3},
-                },
-                'rr_penalty': {'enabled': True, 'penalty_per_person': 4.0, 'peak_exempt': True,
-                               'peak_penalty': 2.0, 'peak_threshold': 0.7},
-            },
-            'pazar': {
-                'shrinkage': {
-                    0: 0.07, 1: 0.07, 2: 0.07, 3: 0.07, 4: 0.07, 5: 0.07, 6: 0.07, 7: 0.07,
-                    8: 0.07, 9: 0.25, 10: 0.18, 11: 0.2, 12: 0.17, 13: 0.16, 14: 0.22,
-                    15: 0.24, 16: 0.24, 17: 0.33, 18: 0.17, 19: 0.18, 20: 0.17, 21: 0.15,
-                    22: 0.1, 23: 0.24, 'default': 0.07,
-                },
-                'kapasite_kaybi': {
-                    0: 0.0, 1: 0.0, 2: 0.0, 3: 0.0, 4: 0.0, 5: 0.0, 6: 0.0, 7: 0.0, 8: 0.0,
-                    9: 0.19, 10: 0.1, 11: 0.13, 12: 0.1, 13: 0.09, 14: 0.15, 15: 0.17,
-                    16: 0.18, 17: 0.26, 18: 0.1, 19: 0.11, 20: 0.1, 21: 0.08, 22: 0.03,
-                    23: 0.17, 'default': 0.08,
-                },
-                'min_per_shift': 5,
-                'cost_inhouse': 1.0,
-                'cost_outsource': 1.0,
-                'time_cost': {
-                    'inhouse': {'07:00': 15, '07:30': 10, '08:00': 1.3, '08:30': 1.3},
-                    'outsource': {'07:00': 1.4, '07:30': 1.4, '08:00': 1.3, '08:30': 1.3},
-                },
-                'rr_penalty': {'enabled': True, 'penalty_per_person': 4.0, 'peak_exempt': True,
-                               'peak_penalty': 2.0, 'peak_threshold': 0.7},
-            },
-        },
-    },
-
-    # #########################################################################
-    # KURUMSAL
-    # #########################################################################
-    'kurumsal': {
-
-        # ---- 1) KİMLİK ----
-        'actual_name': 'kurumsal_cagrilar',
-        'forecast_col': 'kurumsal_nof_call',
-        'companies': ['inhouse'],
-
-        # ---- 2) ÖLÇÜ MODU VE DENGE ----
-        # Fazla/eksik kişiyi kademeli 'denge' cezası yönetir. Hedef K'yı mod seçer:
-        #   'kap'    → K = Kap ihtiyacı (1 kişi saatte 15 çağrı, kapasite kaybı düşülmüş)
-        #   'erlang' → K = Erlang ihtiyacı × (1 + erlang_buffer)
-        # Gece (denge.gece_saat içindeki slotlar) her iki modda Kap. Ana kapsama kuralı her iki modda Erlang.
-        'olcu': 'kap',
-        'denge': {
-            'enabled': True,
-            # (sapma oranı sınırı, ceza) kişi-yarım saat başına; None = sınırsız son kademe
-            'alt': [(0.02, 10.0), (0.10, 200.0), (None, 1500.0)],    # K'nın altında kalma (eksik)
-            'ust': [(0.02, 10.0), (0.20, 200.0), (None, 1500.0)],    # K'nın üstüne çıkma (fazla)
-            'gece_saat': ('00:00', '07:00'),
-            'gece_ust': 1500.0,                 # gece fazla kişi ilk kişiden itibaren bu ceza
-        },
-        'surplus_yontem': 'kap_dengeli',        # fazla inhouse, denge hedefine (K) göre en işe yarayan vardiyaya
-        'kap_modu': {},
-        'erlang_modu': {
-            'erlang_buffer': 0.0,               # K = Erlang × (1 + buffer). 0 = saf Erlang; öneri 0,05-0,10, denemeyle
-            'rr_penalty': {'enabled': False},   # Erlang modunda fazlayı denge frenliyor (bütün gün tiplerinde kapalı)
-        },
-
-        # ---- 3) KADRO ----
-        'kadro_inhouse': {
-            'hafta_2': 49, 'hafta_3': 51, 'hafta_4': 48, 'hafta_5': 50, 'hafta_6': 51,
-            'default': 50,
-        },
-        'part_time_count': 4,
-
-        # ---- 4) GECE ----
-        'gece': {
-            'kap_ihtiyac': {'enabled': True, 'saat': ('00:00', '07:00')},   # gece ihtiyacı Kap ölçüsüyle (2 → 1 kişi)
-        },
-
-        # ---- 5) CEZALAR ----
-        'vardiya_acma': {
-            'hafta_ici': {'inhouse': 200.0},
-            'hafta_sonu': {'inhouse': 200.0},
-        },
-        'yayma': 0.0,
-
-        # ---- 6) FAZLA DAĞITIM ----
-        'surplus_only_assigned': True,          # yalnız MIP'in açtığı vardiyalara (1-2 kişilik vardiya açılmasın)
-        'surplus_windows': [
-            {'name': 'sabah', 'start': '08:00', 'end': '10:30', 'ratio': 0.7, 'grup': 'sabah'},
-            {'name': 'aksam', 'start': '15:00', 'end': '19:00', 'ratio': 0.3},
-        ],
-
-        # ---- 7) ÇÖZÜCÜ ----
-        'gap_rel': 0.001,
-
-        # ---- 8) GÜN TİPLERİ ----
-        'gun_tipleri': {
-            'hafta_ici': {
-                'shrinkage': {
-                    0: 0.03, 1: 0.03, 2: 0.03, 3: 0.03, 4: 0.03, 5: 0.03, 6: 0.03, 7: 0.03,
-                    8: 0.03, 9: 0.21, 10: 0.08, 11: 0.11, 12: 0.24, 13: 0.22, 14: 0.1,
-                    15: 0.21, 16: 0.25, 17: 0.21, 18: 0.13, 19: 0.11, 20: 0.08, 21: 0.18,
-                    22: 0.2, 23: 0.11, 'default': 0.0,
-                },
-                'kapasite_kaybi': {
-                    0: 0.0, 1: 0.0, 2: 0.0, 3: 0.0, 4: 0.0, 5: 0.0, 6: 0.0, 7: 0.0, 8: 0.0,
-                    9: 0.18, 10: 0.05, 11: 0.08, 12: 0.21, 13: 0.19, 14: 0.07, 15: 0.18,
-                    16: 0.22, 17: 0.18, 18: 0.1, 19: 0.08, 20: 0.05, 21: 0.15, 22: 0.17,
-                    23: 0.08, 'default': 0.08,
-                },
-                'min_per_shift': 0,
-                'min_per_shift_overrides': {},
-                'cost_inhouse': 1.0,
-                'time_cost': {'inhouse': {'07:00': 100.0, '07:30': 50.0}},
-                'rr_penalty': {'enabled': False, 'penalty_per_person': 4.0, 'peak_exempt': False,
-                               'peak_penalty': 2.0, 'peak_threshold': 0.7},    # KAPALI
-            },
-            'cumartesi': {
-                'shrinkage': {
-                    0: 0.02, 1: 0.02, 2: 0.02, 3: 0.02, 4: 0.02, 5: 0.02, 6: 0.02, 7: 0.02,
-                    8: 0.05, 9: 0.21, 10: 0.13, 11: 0.12, 12: 0.14, 13: 0.21, 14: 0.18,
-                    15: 0.24, 16: 0.26, 17: 0.24, 18: 0.17, 19: 0.14, 20: 0.17, 21: 0.12,
-                    22: 0.15, 23: 0.13, 'default': 0.05,
-                },
-                'kapasite_kaybi': {
-                    0: 0.0, 1: 0.0, 2: 0.0, 3: 0.0, 4: 0.0, 5: 0.0, 6: 0.0, 7: 0.0, 8: 0.0,
-                    9: 0.16, 10: 0.08, 11: 0.07, 12: 0.09, 13: 0.16, 14: 0.13, 15: 0.19,
-                    16: 0.21, 17: 0.18, 18: 0.12, 19: 0.09, 20: 0.12, 21: 0.07, 22: 0.1,
-                    23: 0.08, 'default': 0.08,
-                },
-                'min_per_shift': 0,
-                'cost_inhouse': 1.0,
-                'time_cost': {'inhouse': {'07:00': 100.0, '07:30': 50.0}},
-                'rr_penalty': {'enabled': True, 'penalty_per_person': 4.0, 'peak_exempt': True,
-                               'peak_penalty': 2.0, 'peak_threshold': 0.7},
-            },
-            'pazar': {
-                'shrinkage': {
-                    0: 0.02, 1: 0.02, 2: 0.02, 3: 0.02, 4: 0.02, 5: 0.02, 6: 0.02, 7: 0.02,
-                    8: 0.02, 9: 0.25, 10: 0.18, 11: 0.2, 12: 0.17, 13: 0.16, 14: 0.22,
-                    15: 0.24, 16: 0.24, 17: 0.33, 18: 0.17, 19: 0.18, 20: 0.17, 21: 0.15,
-                    22: 0.1, 23: 0.24, 'default': 0.07,
-                },
-                'kapasite_kaybi': {
-                    0: 0.0, 1: 0.0, 2: 0.0, 3: 0.0, 4: 0.0, 5: 0.0, 6: 0.0, 7: 0.0, 8: 0.0,
-                    9: 0.19, 10: 0.1, 11: 0.13, 12: 0.1, 13: 0.09, 14: 0.15, 15: 0.17,
-                    16: 0.18, 17: 0.26, 18: 0.1, 19: 0.11, 20: 0.1, 21: 0.08, 22: 0.03,
-                    23: 0.17, 'default': 0.08,
-                },
-                'min_per_shift': 0,
-                'cost_inhouse': 1.0,
-                'time_cost': {'inhouse': {'07:00': 100.0, '07:30': 50.0}},
-                'rr_penalty': {'enabled': True, 'penalty_per_person': 4.0, 'peak_exempt': True,
-                               'peak_penalty': 2.0, 'peak_threshold': 0.7},
-            },
-        },
-    },
-
-    # #########################################################################
-    # GOLD
-    # #########################################################################
-    'gold': {
-
-        # ---- 1) KİMLİK ----
-        'actual_name': 'gold_cagrilar',
-        'forecast_col': 'gold_nof_call',        # yatırımı içermez
-        'companies': ['inhouse'],
-
-        # ---- 2) ÖLÇÜ MODU VE DENGE ----
-        # Fazla/eksik kişiyi kademeli 'denge' cezası yönetir. Hedef K'yı mod seçer:
-        #   'kap'    → K = Kap ihtiyacı (1 kişi saatte 15 çağrı, kapasite kaybı düşülmüş)
-        #   'erlang' → K = Erlang ihtiyacı × (1 + erlang_buffer)
-        # Gece (denge.gece_saat içindeki slotlar) her iki modda Kap. Ana kapsama kuralı her iki modda Erlang.
-        'olcu': 'kap',
-        'denge': {
-            'enabled': True,
-            # (sapma oranı sınırı, ceza) kişi-yarım saat başına; None = sınırsız son kademe
-            'alt': [(0.02, 10.0), (0.10, 200.0), (None, 1500.0)],    # K'nın altında kalma (eksik)
-            'ust': [(0.02, 10.0), (0.20, 200.0), (None, 1500.0)],    # K'nın üstüne çıkma (fazla)
-            'gece_saat': ('00:00', '07:00'),
-            'gece_ust': 1500.0,                 # gece fazla kişi ilk kişiden itibaren bu ceza
-            'kurallar': [
-                {'gunler': ('hafta_ici',), 'start': '07:00', 'end': '08:00', 'ust_carpan': 2.0},          # sabah fazlası ×2
-                {'gunler': ('cumartesi', 'pazar'), 'start': '07:00', 'end': '08:00', 'ust_carpan': 2.0},
-                {'gunler': ('cumartesi', 'pazar'), 'start': '09:00', 'end': '16:00', 'alt_carpan': 3.0},  # h.sonu öğlen eksiği ×3
-            ],
-        },
-        'surplus_yontem': 'kap_dengeli',        # fazla inhouse, denge hedefine (K) göre en işe yarayan vardiyaya
-        'kap_modu': {},
-        'erlang_modu': {
-            'erlang_buffer': 0.0,               # K = Erlang × (1 + buffer). 0 = saf Erlang; öneri 0,05-0,10, denemeyle
-            'rr_penalty': {'enabled': False},   # Erlang modunda fazlayı denge frenliyor (bütün gün tiplerinde kapalı)
-        },
-
-        # ---- 3) KADRO ----
-        'kadro_inhouse': {                      # yatırım ekibi DÜŞÜLMÜŞ girilmeli
-            'hafta_2': 92, 'hafta_3': 90, 'hafta_4': 88, 'hafta_5': 89, 'hafta_6': 95,
-            'default': 90,
-        },
-        'part_time_count': 9,
-
-        # ---- 4) GECE ----
-        'gece': {
-            'kap_ihtiyac': {'enabled': True, 'saat': ('00:00', '07:00')},   # gece ihtiyacı Kap ölçüsüyle (2 → 1 kişi)
-            # 00:00'da başlayan vardiyada her gün TAM 'kisi' kişi; her 1 kişi sapma 'ceza' (kişi-gün)
-            'sabit_kisi': {'00:00': {'kisi': 1, 'ceza': 200000.0}},
-            # Gece başında eksik kişi cezası genel gece cezası (3.000) yerine bu
-            'bas_kapsama': {'enabled': True, 'saat': ('00:00', '03:30'), 'ceza': 20000.0},
-        },
-
-        # ---- 5) CEZALAR ----
-        'vardiya_acma': {
-            'hafta_ici': {},                    # hafta içi ceza yok
-            'hafta_sonu': {'inhouse': 3000.0},  # hafta sonu az sayıda vardiya açılsın
-        },
-        'yayma': 0.0,
-
-        # ---- 6) FAZLA DAĞITIM ----
-        'surplus_only_assigned': False,
-        'surplus_windows': [
-            {'name': 'gec_sabah', 'start': '08:30', 'end': '10:30', 'ratio': 0.7, 'grup': 'sabah'},
-            {'name': 'aksam',     'start': '15:00', 'end': '19:00', 'ratio': 0.3},
-        ],
-
-        # ---- 7) ÇÖZÜCÜ ----
-        'gap_rel': 0.001,
-
-        # ---- 8) GÜN TİPLERİ ----
-        'gun_tipleri': {
-            'hafta_ici': {
-                'shrinkage': {
-                    0: 0.03, 1: 0.03, 2: 0.03, 3: 0.03, 4: 0.03, 5: 0.03, 6: 0.03, 7: 0.03,
-                    8: 0.03, 9: 0.21, 10: 0.08, 11: 0.11, 12: 0.24, 13: 0.22, 14: 0.1,
-                    15: 0.21, 16: 0.25, 17: 0.21, 18: 0.13, 19: 0.11, 20: 0.08, 21: 0.18,
-                    22: 0.2, 23: 0.11, 'default': 0.0,
-                },
-                'kapasite_kaybi': {
-                    0: 0.0, 1: 0.0, 2: 0.0, 3: 0.0, 4: 0.0, 5: 0.0, 6: 0.0, 7: 0.0, 8: 0.0,
-                    9: 0.18, 10: 0.05, 11: 0.08, 12: 0.21, 13: 0.19, 14: 0.07, 15: 0.18,
-                    16: 0.22, 17: 0.18, 18: 0.1, 19: 0.08, 20: 0.05, 21: 0.15, 22: 0.17,
-                    23: 0.08, 'default': 0.08,
-                },
-                'min_per_shift': 13,
-                'min_per_shift_overrides': {'18:00': 0, '19:00': 0, '00:00': 0},   # bu saatlerde eşik yok
-                'cost_inhouse': 1.0,
-                'time_cost': {'inhouse': {'07:00': 400.0, '07:30': 300.0}},   # 07:00 açmak çok pahalı
-                'rr_penalty': {'enabled': False, 'penalty_per_person': 2.0, 'peak_exempt': False,
-                               'peak_penalty': 4.0, 'peak_threshold': 0.7},    # KAPALI
-            },
-            'cumartesi': {
-                'shrinkage': {
-                    0: 0.05, 1: 0.05, 2: 0.05, 3: 0.05, 4: 0.05, 5: 0.05, 6: 0.05, 7: 0.05,
-                    8: 0.05, 9: 0.21, 10: 0.13, 11: 0.12, 12: 0.14, 13: 0.21, 14: 0.18,
-                    15: 0.24, 16: 0.26, 17: 0.24, 18: 0.17, 19: 0.14, 20: 0.17, 21: 0.12,
-                    22: 0.15, 23: 0.13, 'default': 0.05,
-                },
-                'kapasite_kaybi': {
-                    0: 0.0, 1: 0.0, 2: 0.0, 3: 0.0, 4: 0.0, 5: 0.0, 6: 0.0, 7: 0.0, 8: 0.0,
-                    9: 0.16, 10: 0.08, 11: 0.07, 12: 0.09, 13: 0.16, 14: 0.13, 15: 0.19,
-                    16: 0.21, 17: 0.18, 18: 0.12, 19: 0.09, 20: 0.12, 21: 0.07, 22: 0.1,
-                    23: 0.08, 'default': 0.08,
-                },
-                'min_per_shift': 0,
-                'cost_inhouse': 1.0,
-                'time_cost': {'inhouse': {'07:00': 400.0, '07:30': 300.0}},
-                'rr_penalty': {'enabled': True, 'penalty_per_person': 4.0, 'peak_exempt': True,
-                               'peak_penalty': 2.0, 'peak_threshold': 0.7},
-            },
-            'pazar': {
-                'shrinkage': {
-                    0: 0.07, 1: 0.07, 2: 0.07, 3: 0.07, 4: 0.07, 5: 0.07, 6: 0.07, 7: 0.07,
-                    8: 0.07, 9: 0.25, 10: 0.18, 11: 0.2, 12: 0.17, 13: 0.16, 14: 0.22,
-                    15: 0.24, 16: 0.24, 17: 0.33, 18: 0.17, 19: 0.18, 20: 0.17, 21: 0.15,
-                    22: 0.1, 23: 0.24, 'default': 0.07,
-                },
-                'kapasite_kaybi': {
-                    0: 0.0, 1: 0.0, 2: 0.0, 3: 0.0, 4: 0.0, 5: 0.0, 6: 0.0, 7: 0.0, 8: 0.0,
-                    9: 0.19, 10: 0.1, 11: 0.13, 12: 0.1, 13: 0.09, 14: 0.15, 15: 0.17,
-                    16: 0.18, 17: 0.26, 18: 0.1, 19: 0.11, 20: 0.1, 21: 0.08, 22: 0.03,
-                    23: 0.17, 'default': 0.08,
-                },
-                'min_per_shift': 0,
-                'cost_inhouse': 1.0,
-                'time_cost': {'inhouse': {'07:00': 400.0, '07:30': 300.0}},
-                'rr_penalty': {'enabled': True, 'penalty_per_person': 4.0, 'peak_exempt': True,
-                               'peak_penalty': 2.0, 'peak_threshold': 0.7},
-            },
-        },
-    },
-
-    # #########################################################################
-    # YATIRIM
-    # #########################################################################
-    'yatirim': {
-
-        # ---- 1) KİMLİK ----
-        'actual_name': 'yatirim_cagrilar',
-        'forecast_col': 'yatirim_nof_call',
-        'companies': ['inhouse'],
-
-        # ---- 2) ÖLÇÜ MODU VE DENGE ----
-        # Fazla/eksik kişiyi kademeli 'denge' cezası yönetir. Hedef K'yı mod seçer:
-        #   'kap'    → K = Kap ihtiyacı (1 kişi saatte 15 çağrı, kapasite kaybı düşülmüş)
-        #   'erlang' → K = Erlang ihtiyacı × (1 + erlang_buffer)
-        # Gece (denge.gece_saat içindeki slotlar) her iki modda Kap. Ana kapsama kuralı her iki modda Erlang.
-        'olcu': 'kap',
-        'denge': {
-            'enabled': True,
-            # (sapma oranı sınırı, ceza) kişi-yarım saat başına; None = sınırsız son kademe
-            'alt': [(0.02, 10.0), (0.10, 200.0), (None, 1500.0)],    # K'nın altında kalma (eksik)
-            'ust': [(0.02, 10.0), (0.20, 200.0), (None, 1500.0)],    # K'nın üstüne çıkma (fazla)
-            'gece_saat': ('00:00', '07:00'),
-            'gece_ust': 1500.0,                 # gece fazla kişi ilk kişiden itibaren bu ceza
-        },
-        'surplus_yontem': 'kap_dengeli',        # fazla inhouse, denge hedefine (K) göre en işe yarayan vardiyaya
-        'kap_modu': {},
-        'erlang_modu': {
-            'erlang_buffer': 0.0,               # K = Erlang × (1 + buffer). 0 = saf Erlang; öneri 0,05-0,10, denemeyle
-            'rr_penalty': {'enabled': False},   # Erlang modunda fazlayı denge frenliyor (bütün gün tiplerinde kapalı)
-        },
-
-        # ---- 3) KADRO ----
-        'kadro_inhouse': {
-            'hafta_2': 32, 'hafta_3': 33, 'hafta_4': 33, 'hafta_5': 31, 'hafta_6': 32,
-            'default': 35,
-        },
-        'part_time_count': 1,
-
-        # ---- 4) GECE ---- (yatırımda gece özel kuralı yok)
-
-        # ---- 5) CEZALAR ----
-        'vardiya_acma': {
-            'hafta_ici': {'inhouse': 50.0},
-            'hafta_sonu': {'inhouse': 50.0},
-        },
-        'yayma': 0.0,
-
-        # ---- 6) FAZLA DAĞITIM ----
-        'surplus_only_assigned': True,
-        'surplus_windows': [
-            {'name': 'sabah', 'start': '08:00', 'end': '10:30', 'ratio': 0.7, 'grup': 'sabah'},
-            {'name': 'aksam', 'start': '15:00', 'end': '19:00', 'ratio': 0.3},
-        ],
-
-        # ---- 7) ÇÖZÜCÜ ----
-        'gap_rel': 0.001,
-
-        # ---- 8) GÜN TİPLERİ ----
-        'gun_tipleri': {
-            'hafta_ici': {
-                'shrinkage': {
-                    0: 0.0, 1: 0.0, 2: 0.0, 3: 0.0, 4: 0.0, 5: 0.0, 6: 0.0, 7: 0.0,   # gece mola payı 0
-                    8: 0.03, 9: 0.21, 10: 0.08, 11: 0.11, 12: 0.24, 13: 0.22, 14: 0.1,
-                    15: 0.21, 16: 0.25, 17: 0.21, 18: 0.13, 19: 0.11, 20: 0.08, 21: 0.18,
-                    22: 0.2, 23: 0.11, 'default': 0.0,
-                },
-                'kapasite_kaybi': {
-                    0: 0.0, 1: 0.0, 2: 0.0, 3: 0.0, 4: 0.0, 5: 0.0, 6: 0.0, 7: 0.0, 8: 0.0,
-                    9: 0.18, 10: 0.05, 11: 0.08, 12: 0.21, 13: 0.19, 14: 0.07, 15: 0.18,
-                    16: 0.22, 17: 0.18, 18: 0.1, 19: 0.08, 20: 0.05, 21: 0.15, 22: 0.17,
-                    23: 0.08, 'default': 0.08,
-                },
-                'min_per_shift': 0,                 # 35 kişilik ekip, 13 eşiği yok
-                'min_per_shift_overrides': {},
-                'cost_inhouse': 1.0,
-                'time_cost': {'inhouse': {'07:00': 100.0, '07:30': 50.0}},
-                'rr_penalty': {'enabled': False, 'penalty_per_person': 2.0, 'peak_exempt': False,
-                               'peak_penalty': 4.0, 'peak_threshold': 0.7},    # KAPALI
-            },
-            'cumartesi': {
-                'shrinkage': {
-                    0: 0.05, 1: 0.05, 2: 0.05, 3: 0.05, 4: 0.05, 5: 0.05, 6: 0.05, 7: 0.05,
-                    8: 0.05, 9: 0.21, 10: 0.13, 11: 0.12, 12: 0.14, 13: 0.21, 14: 0.18,
-                    15: 0.24, 16: 0.26, 17: 0.24, 18: 0.17, 19: 0.14, 20: 0.17, 21: 0.12,
-                    22: 0.15, 23: 0.13, 'default': 0.05,
-                },
-                'kapasite_kaybi': {
-                    0: 0.0, 1: 0.0, 2: 0.0, 3: 0.0, 4: 0.0, 5: 0.0, 6: 0.0, 7: 0.0, 8: 0.0,
-                    9: 0.16, 10: 0.08, 11: 0.07, 12: 0.09, 13: 0.16, 14: 0.13, 15: 0.19,
-                    16: 0.21, 17: 0.18, 18: 0.12, 19: 0.09, 20: 0.12, 21: 0.07, 22: 0.1,
-                    23: 0.08, 'default': 0.08,
-                },
-                'min_per_shift': 0,
-                'cost_inhouse': 1.0,
-                'time_cost': {'inhouse': {'07:00': 100.0, '07:30': 50.0}},
-                'rr_penalty': {'enabled': True, 'penalty_per_person': 4.0, 'peak_exempt': True,
-                               'peak_penalty': 2.0, 'peak_threshold': 0.7},
-            },
-            'pazar': {
-                'shrinkage': {
-                    0: 0.07, 1: 0.07, 2: 0.07, 3: 0.07, 4: 0.07, 5: 0.07, 6: 0.07, 7: 0.07,
-                    8: 0.07, 9: 0.25, 10: 0.18, 11: 0.2, 12: 0.17, 13: 0.16, 14: 0.22,
-                    15: 0.24, 16: 0.24, 17: 0.33, 18: 0.17, 19: 0.18, 20: 0.17, 21: 0.15,
-                    22: 0.1, 23: 0.24, 'default': 0.07,
-                },
-                'kapasite_kaybi': {
-                    0: 0.0, 1: 0.0, 2: 0.0, 3: 0.0, 4: 0.0, 5: 0.0, 6: 0.0, 7: 0.0, 8: 0.0,
-                    9: 0.19, 10: 0.1, 11: 0.13, 12: 0.1, 13: 0.09, 14: 0.15, 15: 0.17,
-                    16: 0.18, 17: 0.26, 18: 0.1, 19: 0.11, 20: 0.1, 21: 0.08, 22: 0.03,
-                    23: 0.17, 'default': 0.08,
-                },
-                'min_per_shift': 0,
-                'cost_inhouse': 1.0,
-                'time_cost': {'inhouse': {'07:00': 100.0, '07:30': 50.0}},
-                'rr_penalty': {'enabled': True, 'penalty_per_person': 4.0, 'peak_exempt': True,
-                               'peak_penalty': 2.0, 'peak_threshold': 0.7},
-            },
-        },
-    },
-}
-
-
-# =============================================================================
-# AYAR ÇÖZME — model bu fonksiyonlarla okur
-# =============================================================================
-
-# Kuyruk bölümündeki bu alt bloklar doğrudan ayar değil; ayar() onları ayrıca işler
-_ALT_BLOKLAR = ('gun_tipleri', 'kap_modu', 'erlang_modu')
-
-
-def gun_tipi(date_like):
-    """tarih → 'hafta_ici' | 'cumartesi' | 'pazar'"""
-    import pandas as pd
-    wd = pd.to_datetime(date_like).weekday()          # weekday(): Pzt=0 … Pzr=6
-    return 'cumartesi' if wd == 5 else 'pazar' if wd == 6 else 'hafta_ici'
-
-
-def kuyruklar(config):
-    """Config'teki kuyruk adları, yazıldıkları sırayla: ['kitle', 'kurumsal', 'gold', 'yatirim']"""
-    return [k for k in config if k != 'genel']
-
-
-def ayar(config, queue, date_like=None):
-    """Bir kuyruğun (ve verilirse bir günün) bütün ayarları, TEK DÜZ sözlük olarak.
-
-    Öncelik (sonra yazılan öncekini ezer):
-      1) genel                         → herkese ortak varsayılanlar
-      2) kuyruk bölümü                 → config[queue] (gun_tipleri / mod blokları hariç)
-      3) gün tipi bloğu                → config[queue]['gun_tipleri'][<o günün tipi>]  (yalnız tarih verilirse)
-      4) seçili mod bloğu              → config[queue]['kap_modu'] ya da ['erlang_modu']
-    Ezme anahtar düzeyinde: bir sözlük yazılırsa öncekinin o sözlüğünün yerine geçer.
-
-    Dönen sözlüğe üç bilgi eklenir: '_kuyruk', '_olcu' ('kap'/'erlang'), '_gun_tipi' (tarih verilirse).
-    Gün tipi bloğunda 'time_cost' yoksa genel 'time_cost_default' o gün tipi için kullanılır.
-    Sığ kopya: içteki sözlükler config'le ortaktır, değiştirilmemeli.
-
-    Örnek: ayar(CONFIG, 'gold', '2026-12-12')['min_per_shift'] → 0 (cumartesi bloğu)
-           ayar(CONFIG, 'gold')['gap_rel']                     → 0.001 (gold geneli ezer)
+        grup_adindan_kuyruga[str(config[kuyruk].get('actual_name', kuyruk)).lower()] = kuyruk
+        grup_adindan_kuyruga[kuyruk.lower()] = kuyruk
+    tablo['model_kuyrugu'] = (tablo['line_based_main_group'].astype(str).str.strip().str.lower()
+                              .map(grup_adindan_kuyruga))
+
+    def vardiya_saatleri(vardiya_metni):
+        """'08:00-17:00' → ('08:00', '17:00'); saat değilse (off / izin) None. 24 → 00."""
+        eslesme = re.fullmatch(r'\s*(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})\s*', str(vardiya_metni))
+        if not eslesme:
+            return None
+        bas_saat, bas_dakika, bit_saat, bit_dakika = (int(deger) for deger in eslesme.groups())
+        return (f"{bas_saat % 24:02d}:{bas_dakika:02d}", f"{bit_saat % 24:02d}:{bit_dakika:02d}")
+
+    tablo['model_vardiya_saatleri'] = tablo['vardiya'].map(vardiya_saatleri)
+    tablo['model_kisi'] = pd.to_numeric(tablo['kisi_sayisi'], errors='coerce').fillna(0).astype(int)
+    tablo['model_part_time'] = pd.to_numeric(tablo['kismi_flg'], errors='coerce').fillna(0) == 1
+    # Kuyruğu tanınan, saati olan ve kişisi olan satırlar kalır
+    return tablo[tablo['model_kuyrugu'].notna() & tablo['model_vardiya_saatleri'].notna()
+                 & (tablo['model_kisi'] > 0)]
+
+
+def devrik_dagilimi(df_onceki, yil, ay, config=CONFIG_UNIFIED, kuyruk_listesi=('kitle', 'kurumsal', 'gold'),
+                    verbose=True):
+    """Devrik hafta girdisi: önceki ayın SON günü çalışan inhouse kişilerin vardiya dağılımı.
+
+    Yalnız ayın 1'i Salı-Cuma ise üretilir (Pazartesi → devralınacak hafta yok,
+    Cumartesi/Pazar → hafta sonu takım sürekliliği sorunu değil). Devrik günler =
+    ayın 1'i .. ilk Cuma. Kaynak = önceki ayın son günü (ör. 30 Eylül). PT sayılmaz.
+
+    Dönüş: {kuyruk: {'gunler', 'kaynak_gun', 'vardiya': {(başlangıç, bitiş): kişi}}} ya da None
     """
-    if queue not in config or queue == 'genel':
-        raise ValueError(f"config'te '{queue}' kuyruğu yok — tanımlı: {kuyruklar(config)}")
-    q = config[queue]
-    A = dict(config['genel'])                                                # 1) genel
-    A.update({k: v for k, v in q.items() if k not in _ALT_BLOKLAR})          # 2) kuyruk
-    if date_like is not None:
-        tip = gun_tipi(date_like)
-        blok = (q.get('gun_tipleri') or {}).get(tip)
-        if blok is None:
-            raise ValueError(f"config['{queue}']['gun_tipleri']['{tip}'] yok")
-        A.update(blok)                                                       # 3) gün tipi
-        if 'time_cost' not in blok:
-            A['time_cost'] = (A.get('time_cost_default') or {}).get(tip, {})
-        A['_gun_tipi'] = tip
-    olcu = q.get('olcu', 'kap')
-    if olcu not in ('kap', 'erlang'):
-        raise ValueError(f"config['{queue}']['olcu'] = {olcu!r} — 'kap' ya da 'erlang' olmalı")
-    A.update(q.get(olcu + '_modu') or {})                                    # 4) mod bloğu
-    A['_kuyruk'] = queue
-    A['_olcu'] = olcu
-    return A
+    ayin_ilk_gunu = dt.date(yil, ay, 1)
+    # Ayın 1'i Salı-Cuma değilse devrik hafta yok
+    if ayin_ilk_gunu.weekday() not in (1, 2, 3, 4):
+        if verbose:
+            print(f"▶ Devrik hafta YOK: ayın 1'i {GUN_ADLARI[ayin_ilk_gunu.weekday()]} → tahmine göre planlanır")
+        return None
+    # Devrik günler: ayın 1'inden ilk Cuma'ya kadar
+    devrik_gunleri = [(ayin_ilk_gunu + dt.timedelta(days=fark)).isoformat()
+                      for fark in range(5 - ayin_ilk_gunu.weekday())]
+    kaynak_gun = (ayin_ilk_gunu - dt.timedelta(days=1)).isoformat()
+    if df_onceki is None or len(df_onceki) == 0:
+        print(f"⚠ Devrik hafta ({devrik_gunleri[0]}..{devrik_gunleri[-1]}) ama df_onceki YOK → tahmine göre planlanır")
+        return None
+
+    calisanlar = onceki_ay_planini_oku(df_onceki, kaynak_gun, config, kuyruk_listesi)
+    calisanlar = calisanlar[~calisanlar['model_part_time']]   # PT sayılmaz
+    devrik = {}
+    for kuyruk in kuyruk_listesi:
+        kuyrugun_calisanlari = calisanlar[calisanlar['model_kuyrugu'] == kuyruk]
+        if len(kuyrugun_calisanlari) == 0:
+            if verbose:
+                print(f"  ⚠ devrik {kuyruk}: {kaynak_gun} için çalışan agent yok → {kuyruk} tahmine göre")
+            continue
+        # Aynı saatli vardiyaların kişileri toplanır: {(başlangıç, bitiş): kişi}
+        vardiya_kisileri = (kuyrugun_calisanlari.groupby('model_vardiya_saatleri')['model_kisi']
+                            .sum().astype(int).to_dict())
+        devrik[kuyruk] = {'gunler': devrik_gunleri, 'kaynak_gun': kaynak_gun, 'vardiya': vardiya_kisileri}
+        if verbose:
+            print(f"▶ Devrik {kuyruk}: {devrik_gunleri[0]}..{devrik_gunleri[-1]} ← {kaynak_gun} planı, "
+                  f"{sum(vardiya_kisileri.values())} inhouse / {len(vardiya_kisileri)} vardiya: "
+                  + ', '.join(f"{bas}-{bit} {kisi}" for (bas, bit), kisi in sorted(vardiya_kisileri.items())))
+    return devrik or None
+
+
+def onceki_ay_gece_vardiyalari(df_onceki, yil, ay, config=CONFIG_UNIFIED,
+                               kuyruk_listesi=('kitle', 'kurumsal', 'gold')):
+    """Önceki ayın son günü GECE YARISINI AŞAN inhouse / PT vardiyaları.
+
+    df_onceki'den (ör. 30 Eylül 17:00-01:00) → gece_sarkan_gunu girdisi:
+    {kuyruk: [(başlangıç, bitiş, 'inhouse' | 'part_time', kişi), ...]}. Ayın günü ne
+    olursa olsun gerekir (1 Ekim 00:00-02:00 bu kişilerle dolu). Outsource
+    df_onceki'de YOK → elle verilir (onceki_ay_bilgileri, elle_gece_vardiyalari).
+    """
+    gece_vardiyalari = {kuyruk: [] for kuyruk in kuyruk_listesi}
+    if df_onceki is None or len(df_onceki) == 0:
+        return gece_vardiyalari
+    kaynak_gun = (dt.date(yil, ay, 1) - dt.timedelta(days=1)).isoformat()
+    calisanlar = onceki_ay_planini_oku(df_onceki, kaynak_gun, config, kuyruk_listesi)
+    # Bitiş < başlangıç ve bitiş 00:00 değil → ertesi güne sarkıyor
+    calisanlar = calisanlar[calisanlar['model_vardiya_saatleri'].map(
+        lambda saatler: saatler[1] < saatler[0] and saatler[1] != '00:00')]
+    # Kuyruk × vardiya × PT mi gruplarına göre kişiler toplanır
+    for (kuyruk, saatler, part_time_mi), grup in calisanlar.groupby(
+            ['model_kuyrugu', 'model_vardiya_saatleri', 'model_part_time']):
+        gece_vardiyalari[kuyruk].append((saatler[0], saatler[1], 'part_time' if part_time_mi else 'inhouse',
+                                         int(grup['model_kisi'].sum())))
+    return gece_vardiyalari
+
+
+def gece_sarkan_gunu(vardiyalar):
+    """Önceki ayın son gecesinin vardiyalarını bir "gün sonucu" biçimine çevirir.
+
+    NE İÇİN: ayın 1'inin ilk saatleri önceki ayın son akşamının vardiyasıyla dolu.
+    O gün bu ayın sonucunda olmadığı için sarkan bilinmiyor → ayın 1'i gece
+    slotlarında EKSİK kadro görünürdü. Bu fonksiyon o günü sarkan hesabına yetecek
+    kadar (shift_coverage + assignments) kurar; başka hiçbir yerde kullanılmaz.
+
+    vardiyalar: {kuyruk: [(başlangıç, bitiş, şirket, kişi), ...]}
+        Örn: {'kitle': [('19:00', '03:00', 'outsource', 13)], 'gold': [('19:00', '03:00', 'inhouse', 4)]}
+        Yalnız gece yarısını aşan vardiyaları yazmak yeter. şirket: 'inhouse' / 'outsource' / 'part_time'
+    Dönüş: {kuyruk: {'mip_info': {'shift_coverage': {...}, 'assignments': {...}}}}
+    """
+    slotlar = [f"{saat:02d}:{dakika:02d}" for saat in range(24) for dakika in (0, 30)]   # 48 yarım saat
+    gun_sonucu = {}
+    for kuyruk, vardiya_listesi in (vardiyalar or {}).items():
+        kapsama, atama = {}, {}
+        for sira, (baslangic, bitis, sirket, kisi) in enumerate(vardiya_listesi or []):
+            baslangic, bitis = str(baslangic)[:5], str(bitis)[:5]
+            duzeltilmis_baslangic = f"{int(baslangic[:2]) % 24:02d}:{baslangic[3:5]}"
+            baslangic_sirasi = slotlar.index(duzeltilmis_baslangic)
+            # '…-24:00' / '…-00:00' → gün sonu; değilse bitişin slot sırası
+            if bitis[:2] in ('24', '00') and bitis[3:5] == '00':
+                bitis_sirasi = len(slotlar)
+            else:
+                bitis_sirasi = slotlar.index(f"{int(bitis[:2]) % 24:02d}:{bitis[3:5]}")
+            # Bitiş başlangıçtan önceyse gece yarısını aşıyor: ertesi güne taşı
+            if bitis_sirasi <= baslangic_sirasi:
+                bitis_sirasi += len(slotlar)
+            butun_slotlar = [slotlar[sira_no % len(slotlar)] for sira_no in range(baslangic_sirasi, bitis_sirasi)]
+            anahtar = f"{baslangic}-{bitis}_{sirket}_{sira}"
+            kapsama[anahtar] = {'shift': f"{baslangic}-{bitis}", 'company': sirket,
+                                'start': baslangic, 'end': bitis,
+                                'slots':    [slot for slot in butun_slotlar if slot >= duzeltilmis_baslangic],
+                                'slots_d1': [slot for slot in butun_slotlar if slot < duzeltilmis_baslangic]}
+            atama[anahtar] = int(kisi)
+        gun_sonucu[kuyruk] = {'mip_info': {'shift_coverage': kapsama, 'assignments': atama}}
+    return gun_sonucu
+
+
+def onceki_ay_bilgileri(df_onceki, yil, ay, config, elle_gece_vardiyalari=None, verbose=True):
+    """Önceki ayın planından ayı çözmek için gereken iki bilgi + pickle adı için gece listesi.
+
+    df_onceki              : önceki ayın Model-2 planı (yoksa None)
+    elle_gece_vardiyalari  : {kuyruk: [(başlangıç, bitiş, 'outsource', kişi), ...]} — df_onceki'de
+                             outsource yok; gece yarısını aşan outsource vardiyaları elle yazılır.
+                             Inhouse YAZILMAZ (df_onceki'den otomatik gelir, çift sayılır).
+    Dönüş: (devrik, gece_vardiyalari, onceki_ay_son_gun)
+      devrik            → ayi_coz'a; ay Salı-Cuma başlamıyorsa None
+      gece_vardiyalari  → pickle_adi'na (ayar izine girer)
+      onceki_ay_son_gun → ayi_coz'a; gece sarkanı yoksa None
+    """
+    kuyruk_listesi = tuple(kuyruklar(config))
+    devrik = devrik_dagilimi(df_onceki, yil, ay, config=config, kuyruk_listesi=kuyruk_listesi, verbose=verbose)
+    onceki_ayin_son_gunu = (dt.date(yil, ay, 1) - dt.timedelta(days=1)).isoformat()
+    # Önceki ayın gece vardiyaları: inhouse / PT otomatik + outsource elle
+    gece_vardiyalari = onceki_ay_gece_vardiyalari(df_onceki, yil, ay, config=config, kuyruk_listesi=kuyruk_listesi)
+    for kuyruk, elle_liste in (elle_gece_vardiyalari or {}).items():
+        gece_vardiyalari.setdefault(kuyruk, []).extend(elle_liste)
+    onceki_ay_son_gun = gece_sarkan_gunu(gece_vardiyalari) if any(gece_vardiyalari.values()) else None
+    if onceki_ay_son_gun:
+        for kuyruk, liste in gece_vardiyalari.items():
+            if liste:
+                print(f"▶ {onceki_ayin_son_gunu} gece sarkanı {kuyruk}: "
+                      + ', '.join(f"{bas}-{bit} {sirket} {kisi}" for bas, bit, sirket, kisi in liste))
+    else:
+        print(f"⚠ {onceki_ayin_son_gunu} gece sarkanı YOK (df_onceki'de gece yarısını aşan vardiya yok, "
+              f"elle de verilmedi) → ayın 1'i gece slotlarında sarkan kadro sayılmaz")
+    return devrik, gece_vardiyalari, onceki_ay_son_gun
+
+
+# =============================================================================
+# TAHMİN TAMPONU
+# =============================================================================
+
+def tahmin_tamponu_uygula(cagri_tablosu, config, kuyruk_listesi, verbose=True):
+    """Kuyrukların 'tahmin_buffer' kurallarını yarım saatlik çağrı tablosuna uygular.
+
+    Kuyruğun toplam ve alt kuyruk çağrı kolonlarının HEPSİ aynı oranla büyütülür →
+    ağırlıklı AHT değişmez, yalnız hacim artar.
+    Dönüş: (tamponlu tablo, özet satırları). Kural yoksa tablo aynen döner.
+    """
+    kurallar = {kuyruk: config[kuyruk].get('tahmin_buffer') or [] for kuyruk in kuyruklar(config)}
+    if not any(kurallar.get(kuyruk) for kuyruk in kuyruk_listesi):
+        return cagri_tablosu, []
+    tablo = cagri_tablosu.copy()
+    gunun_tipi = tablo['data_date'].map(gun_tipi)      # her satırın gün tipi
+    ozet = []
+    for kuyruk in kuyruk_listesi:
+        # Bu kuyruğun büyütülecek kolonları: toplam + alt kuyrukları
+        alt_kuyruklar = ((config['genel'].get('sub_queues', {}) or {}).get(kuyruk, {}) or {}).get('queues', [])
+        kolonlar = [f"{kuyruk}_total"] + [f"{alt_kuyruk}_calls" for alt_kuyruk in alt_kuyruklar]
+        kolonlar = [kolon for kolon in kolonlar if kolon in tablo.columns]
+        if kolonlar:
+            tablo[kolonlar] = tablo[kolonlar].astype(float)   # tam sayı gelebilir → ondalık sığmaz
+        # Her kural: gün tipi + [başlangıç, bitiş) saatlerinde çağrı × (1 + oran)
+        for kural in (kurallar.get(kuyruk) or []):
+            secili = (gunun_tipi.isin(kural['gunler']) & (tablo['slot_30'] >= kural['start'])
+                      & (tablo['slot_30'] < kural['end']))
+            if not secili.any() or not kolonlar:
+                continue
+            toplam_kolonu = f"{kuyruk}_total"
+            once = float(tablo.loc[secili, toplam_kolonu].sum()) if toplam_kolonu in kolonlar else 0.0
+            tablo.loc[secili, kolonlar] = tablo.loc[secili, kolonlar].astype(float) * (1 + float(kural['oran']))
+            ozet.append((kuyruk, '/'.join(kural['gunler']), f"{kural['start']}-{kural['end']}", kural['oran'],
+                         int(tablo.loc[secili, 'data_date'].nunique()),
+                         round(float(tablo.loc[secili, toplam_kolonu].sum()) - once)))
+    if verbose and ozet:
+        print("  TAHMİN BUFFER (ham tahmin pickle'da calls_by_slot_ham):")
+        for kuyruk, gunler, saatler, oran, gun_sayisi, eklenen in ozet:
+            print(f"    {kuyruk:<9} {gunler:<16} {saatler}  %{oran * 100:+.0f}  · {gun_sayisi} gün · {eklenen:+,} çağrı")
+    return tablo, ozet
+
+
+def tahmin_tamponu_metni(config):
+    """Excel koşu kartı için: 'kitle cumartesi 13:00-17:00 %+12; …' ya da 'yok'."""
+    kurallar = {kuyruk: config[kuyruk].get('tahmin_buffer') or [] for kuyruk in kuyruklar(config)}
+    parcalar = [f"{kuyruk} {'/'.join(kural['gunler'])} {kural['start']}-{kural['end']} %{kural['oran'] * 100:+.0f}"
+                for kuyruk, kuyrugun_kurallari in sorted(kurallar.items()) for kural in (kuyrugun_kurallari or [])]
+    return '; '.join(parcalar) if parcalar else 'yok'
+
+
+# =============================================================================
+# AYI ÇÖZ
+# =============================================================================
+
+def ayi_coz(yil, ay, df_forecast, vardiya_tablolari, config=CONFIG_UNIFIED,
+            kuyruk_listesi=('kitle', 'kurumsal', 'gold'), sarkan_devret=None,
+            onceki_ay_son_gun=None, verbose=True, devrik=None):
+    """Bir ayı haftalık modelle çözer.
+
+    df_forecast       : 15 dakikalık tahmin tablosu
+    vardiya_tablolari : {kuyruk: vardiya tablosu}
+    sarkan_devret     : None → config['genel']['sarkan_devret'].
+                        True → bir haftanın Pazar'ından ertesi haftanın Pazartesi'sine sarkan
+                        kadro aktarılır (haftalar SIRAYLA çözülür). False → her hafta sıfırdan.
+    onceki_ay_son_gun : önceki ayın son gününün sonucu ({kuyruk: {...}}; gece_sarkan_gunu çıktısı).
+                        Verilirse ayın 1'ine o günün sarkanı eklenir.
+    devrik            : devrik_dagilimi çıktısı — ilk haftanın hafta içi inhouse'u önceki ayın
+                        son günü dağılımıyla devam eder. None → kapalı.
+
+    Dönüş: {gün: {kuyruk: sonuç ya da None}}. Sonraki ayın yardımcı günleri de içindedir
+           (sonucu_kaydet onları ayrı dosyaya yazar).
+    """
+    if sarkan_devret is None:
+        sarkan_devret = bool(config['genel'].get('sarkan_devret', True))
+    sonuc = {}
+    cagri_tablosu = yarim_saatlik_cagri_tablosu(df_forecast, config=config)
+    tamponsuz_cagri_tablosu = cagri_tablosu           # ham tahmin (rapor için)
+    cagri_tablosu, tampon_ozeti = tahmin_tamponu_uygula(cagri_tablosu, config, kuyruk_listesi, verbose=verbose)
+    haftalar = ayin_haftalari(yil, ay)
+
+    print(f"\n{'='*78}")
+    print(f"BİRLEŞİK HAFTALIK MODEL — {yil}/{ay:02d} · {len(haftalar)} hafta · {len(kuyruk_listesi)} kuyruk")
+    dagitim_acik = (config['genel'].get('surplus', {}) or {}).get('enabled', False)
+    print(f"  Surplus dağıtımı: {'AÇIK (tavan MIP + rr_first)' if dagitim_acik else 'kapalı (eşitlik MIP)'}"
+          f"  |  Paz→Pzt devri: {'açık' if sarkan_devret else 'kapalı'}")
+    print(f"{'='*78}")
+
+    onceki_haftadan_sarkan = {kuyruk: {} for kuyruk in kuyruk_listesi}   # {kuyruk: {slot: kişi}}
+    haftalik_ozetler = []
+    cozulemeyenler = []                                # (kuyruk, ilk gün, son gün, durum)
+
+    ay_metni = f"{yil}-{ay:02d}"                       # '2026-11'
+    tahmindeki_gunler = set(cagri_tablosu['data_date'])
+    for hafta_no, gunler in haftalar:
+        # Sonraki ayın yardımcı günleri (son hafta): tahmini yoksa atılır
+        gunler = [gun for gun in gunler if gun.startswith(ay_metni) or pd.to_datetime(gun) in tahmindeki_gunler]
+        yardimci_gunler = [gun for gun in gunler if not gun.startswith(ay_metni)]
+        haftanin_config = config
+        # Yardımcı günlerin kadrosu bu ayın son haftasınınki olsun (config'teki hafta_N o
+        # ayın değil bu ayın haftası). Config'in kopyasında bu günlere tarih anahtarı eklenir.
+        if yardimci_gunler:
+            haftanin_config = copy.deepcopy(config)
+            for kadro_tablosu in (haftanin_config[kuyruk].get('kadro_inhouse') for kuyruk in kuyruklar(haftanin_config)):
+                if isinstance(kadro_tablosu, dict):
+                    son_hafta_kadrosu = kadro_tablosu.get(
+                        gunler[0], kadro_tablosu.get(f"hafta_{ayin_kacinci_haftasi(gunler[0])}",
+                                                     kadro_tablosu.get('default', 0)))
+                    kadro_tablosu.update({gun: son_hafta_kadrosu for gun in yardimci_gunler})
+        ilk_gun, son_gun = gunler[0], gunler[-1]
+        print(f"\n▶ Hafta {hafta_no}: {ilk_gun} → {son_gun} ({len(gunler)} gün)")
+
+        # Her kuyruk bu hafta için ayrı çözülür
+        for kuyruk in kuyruk_listesi:
+            vardiya_tablosu = (vardiya_tablolari.get(kuyruk) if isinstance(vardiya_tablolari, dict)
+                               else vardiya_tablolari)
+            if vardiya_tablosu is None:
+                print(f"  ✗ {kuyruk}: vardiya tablosu yok")
+                continue
+
+            # ---- haftanın ilk gününe dışarıdan sarkanlar ----
+            # Ayın 1'iyse önceki aydan; değilse (devir açıksa) önceki haftanın Pazar'ından
+            ilk_gune_sarkan = {}
+            if dt.date.fromisoformat(ilk_gun).day == 1 and onceki_ay_son_gun:
+                ilk_gune_sarkan = gunun_sonucundan_sarkanlar(onceki_ay_son_gun, kuyruk)
+                if ilk_gune_sarkan and verbose:
+                    print(f"  ↳ {kuyruk}: önceki aydan {sum(ilk_gune_sarkan.values())} kişi-slot")
+            elif sarkan_devret and onceki_haftadan_sarkan.get(kuyruk):
+                ilk_gune_sarkan = onceki_haftadan_sarkan[kuyruk]
+                if ilk_gune_sarkan and verbose:
+                    print(f"  ↳ {kuyruk}: önceki haftadan {sum(ilk_gune_sarkan.values())} kişi-slot")
+
+            # ---- ERTESİ GÜNE BAKIŞ ----
+            # Haftanın son günü (Pazar) ertesi günün (Pazartesi) gece ilk saatlerini görsün.
+            # Ertesi günün tahmini varsa ve devir açıksa.
+            ertesi_gun = None
+            ertesi_tarih = (dt.date.fromisoformat(son_gun) + dt.timedelta(days=1)).isoformat()
+            if (sarkan_devret and config['genel'].get('ertesi_gun_bakis', False)
+                    and pd.to_datetime(ertesi_tarih) in tahmindeki_gunler):
+                ertesi_satirlar = cagri_tablosu[cagri_tablosu['data_date'] == pd.to_datetime(ertesi_tarih)]
+                toplam_kolonu = f"{kuyruk}_total"
+                ertesi_gun = {
+                    'tarih': ertesi_tarih,
+                    'erl': gunluk_kisi_ihtiyaci(cagri_tablosu, kuyruk, [ertesi_tarih], config).get(ertesi_tarih, {}),
+                    'calls': ({slot: float(cagri or 0) for slot, cagri in
+                               zip(ertesi_satirlar['slot_30'], ertesi_satirlar[toplam_kolonu])}
+                              if toplam_kolonu in ertesi_satirlar.columns else {})}
+
+            # ---- haftayı çöz: MIP ("en az kaç kişi yeter") + MIP sonrası fazla kadro dağıtımı ----
+            gunluk_plan, haftanin_ozeti = haftayi_coz(
+                cagri_tablosu, vardiya_tablosu, kuyruk, gunler, config=haftanin_config,
+                sarkan_ilk_gun=ilk_gune_sarkan or None, inhouse_esitlik=False, verbose=verbose,
+                devrik=(devrik or {}).get(kuyruk),     # yalnız ilk haftanın günlerine uygulanır
+                ertesi_gun=ertesi_gun)
+            # Çözüm yoksa o günler None yazılır; ay sonunda hata verilir
+            if gunluk_plan is None:
+                print(f"  ✗ {kuyruk}: çözüm yok ({haftanin_ozeti})")
+                cozulemeyenler.append((kuyruk, ilk_gun, son_gun, haftanin_ozeti.get('durum')))
+                for gun in gunler:
+                    sonuc.setdefault(gun, {})[kuyruk] = None
+                continue
+
+            # ---- sonucu yaz (bu alan adlarını Model-2 ve Excel okur; değiştirmeyin) ----
+            toplam_kolonu = f"{kuyruk}_total"
+            for gun in gunler:
+                gunun_plani = gunluk_plan[gun]
+                # Gün gün çağrı: MIP'in gördüğü (tamponlu) ve ham tahmin
+                gunun_satirlari = cagri_tablosu[cagri_tablosu['data_date'] == pd.to_datetime(gun)]
+                tamponlu_cagri = ({slot: float(cagri) for slot, cagri in
+                                   zip(gunun_satirlari['slot_30'], gunun_satirlari[toplam_kolonu])}
+                                  if toplam_kolonu in gunun_satirlari.columns else {})
+                ham_satirlar = tamponsuz_cagri_tablosu[tamponsuz_cagri_tablosu['data_date'] == pd.to_datetime(gun)]
+                ham_cagri = ({slot: float(cagri) for slot, cagri in
+                              zip(ham_satirlar['slot_30'], ham_satirlar[toplam_kolonu])}
+                             if toplam_kolonu in ham_satirlar.columns else {})
+                tip = gun_tipi(gun)
+                sonuc.setdefault(gun, {})[kuyruk] = {
+                    'mip_info': gunun_plani,
+                    'erlang_by_slot': gunun_plani['erlang_by_slot'],
+                    'erlang_by_slot_ham': gunun_plani['erlang_by_slot_ham'],
+                    'calls_by_slot': tamponlu_cagri,   # MIP'in gördüğü (tamponlu)
+                    'calls_by_slot_ham': ham_cagri,    # ham tahmin (tampon öncesi)
+                    'actual': None,
+                    'date': pd.to_datetime(gun),
+                    'queue': kuyruk,
+                    'day_type': (None if tip == 'hafta_ici' else tip),
+                    # koşudaki config (Excel'in Kap_RR'ı ve CONFIG sayfası okuyor). Aynı nesne olduğu
+                    # için pickle'a bir kez yazılır.
+                    '_config': config,
+                    # haftanın çözücü sonucu: 'Optimal' = en iyisi kanıtlandı; değilse süre sınırına takıldı
+                    'cozum': {'durum': haftanin_ozeti['durum'], 'sol_status': haftanin_ozeti.get('sol_status'),
+                              'sure_sn': haftanin_ozeti['sure_sn']},
+                }
+
+            if verbose:
+                ozeti_yazdir(haftanin_ozeti)
+            haftalik_ozetler.append(haftanin_ozeti)
+            # Bu haftanın Pazar'ından ertesi haftaya sarkanlar
+            onceki_haftadan_sarkan[kuyruk] = haftanin_son_gununden_sarkanlar(gunluk_plan, gunler)
+
+    aylik_ozeti_yazdir(haftalik_ozetler)
+    if cozulemeyenler:
+        # Plan eksik: pickle ve Excel üretilmesin diye koşu burada durur
+        raise RuntimeError("Çözülemeyen hafta var, plan eksik:\n  "
+                           + "\n  ".join(f"{kuyruk} {ilk} → {son} (durum={durum})"
+                                         for kuyruk, ilk, son, durum in cozulemeyenler))
+    return sonuc
+
+
+def aylik_ozeti_yazdir(haftalik_ozetler):
+    """Her kuyruğun her haftası için tek satır: kişi, açık, fazla, adam-gün, PT, süre, durum."""
+    print(f"\n{'='*78}")
+    print("AYLIK ÖZET")
+    print(f"{'='*78}")
+    print(f"  {'kuyruk':<10}{'hafta':>6}{'gün':>5}{'kişi':>8}{'açık':>8}"
+          f"{'RR fazla':>10}{'adam-gün':>10}{'PT':>8}{'sn':>7}  durum")
+    for ozet in haftalik_ozetler:
+        if not ozet or 'toplam_kisi' not in ozet:
+            continue                                   # çözümsüz hafta
+        print(f"  {ozet['kuyruk']:<10}{ozet['hafta']:>6}{ozet['gun_sayisi']:>5}"
+              f"{sum(ozet['toplam_kisi'].values()):>8}"
+              f"{sum(ozet['kapsama_acik'].values()):>8}"
+              f"{sum(ozet['rr_fazla'].values()):>10}"
+              f"{ozet['adam_gun_kullanilan']:>10}"
+              f"{ozet['pt_gerceklesen']:>8}"
+              f"{ozet.get('sure_sn', 0):>7}  {ozet.get('durum')}")
+    toplam_sure = sum(ozet.get('sure_sn', 0) for ozet in haftalik_ozetler if ozet)
+    print(f"\n  toplam çözüm süresi: {toplam_sure:.1f} sn ({len(haftalik_ozetler)} MIP)")
+    kanitlanmayanlar = [ozet for ozet in haftalik_ozetler if ozet and ozet.get('durum') != 'Optimal']
+    if kanitlanmayanlar:
+        print("  ⚠ süre sınırına takılan (en iyisi kanıtlanmadan kabul edilen): "
+              + ', '.join(f"{ozet['kuyruk']} hafta {ozet['hafta']}" for ozet in kanitlanmayanlar))
+
+
+# =============================================================================
+# PICKLE: ad, kaydet, yükle
+# =============================================================================
+
+def ayar_izi(deger):
+    """Sözlük / liste / demeti anahtar tipinden bağımsız, sıralı ve kararlı bir metne çevirir.
+
+    Aynı ayarlar her zaman aynı metni verir → pickle_adi'ndaki kısa kod da aynı olur.
+    """
+    if isinstance(deger, dict):
+        # Anahtarlar metin olarak sıralanır (sayı ve metin anahtarlar karışık olabilir)
+        return "{" + ",".join(f"{anahtar!s}:{ayar_izi(icerik)}"
+                              for anahtar, icerik in sorted(deger.items(), key=lambda cift: str(cift[0]))) + "}"
+    if isinstance(deger, (list, tuple, set)):
+        elemanlar = [ayar_izi(eleman) for eleman in deger]
+        # Kümenin sırası belli değil → sıralanır; liste ve demetin sırası korunur
+        return "[" + ",".join(sorted(elemanlar) if isinstance(deger, set) else elemanlar) + "]"
+    return repr(deger)
+
+
+def pickle_adi(yil, ay, config, devrik, gece_vardiyalari):
+    """m1_<yıl>_<ay>_<ayar izi>.pkl   (ör. m1_2026_12_a3f9c.pkl)
+
+    Ayar izi = config'in TAMAMI + devrik hafta + önceki ay gece sarkanı → 5 karakter.
+    Aynı ayar → aynı ad (koşu yerine dosyadan yüklenir); TEK ayar değişse (kadro, ceza,
+    kural, tampon …) → yeni ad → yeni koşu. Model KODU değişirse bunu yakalamaz → o
+    durumda dosyayı silin.
+    """
+    iz = hashlib.md5((ayar_izi(config) + ayar_izi(devrik or {}) + ayar_izi(gece_vardiyalari))
+                     .encode()).hexdigest()[:5]
+    return f"m1_{yil}_{ay:02d}_{iz}.pkl"
+
+
+def sonucu_kaydet(sonuc, yil, ay, pickle_dosyasi):
+    """Sonucu iki dosyaya yazar: bu ayın günleri ana dosyaya, sonraki ayın yardımcı
+    günleri '<ad>_ek.pkl' dosyasına. Model-2 ana dosyadaki her günü plan günü sayar;
+    yardımcı günler o yüzden ayrı. Dönüş: (bu ayın sonucu, yardımcı günlerin sonucu)
+    """
+    ay_metni = f"{yil}-{ay:02d}"
+    yardimci_gunler = {gun: deger for gun, deger in sonuc.items() if not gun.startswith(ay_metni)}
+    ayin_gunleri = {gun: deger for gun, deger in sonuc.items() if gun.startswith(ay_metni)}
+    ek_dosya = pickle_dosyasi.replace('.pkl', '_ek.pkl')
+    with open(pickle_dosyasi, 'wb') as dosya:
+        pickle.dump(ayin_gunleri, dosya)
+    with open(ek_dosya, 'wb') as dosya:
+        pickle.dump(yardimci_gunler, dosya)
+    print(f"\nKaydedildi: {pickle_dosyasi} ({len(ayin_gunleri)} gün) + {ek_dosya} ({len(yardimci_gunler)} yardımcı gün)")
+    return ayin_gunleri, yardimci_gunler
+
+
+def sonucu_yukle(pickle_dosyasi):
+    """Daha önce kaydedilmiş sonucu yükler: (bu ayın sonucu, yardımcı günler) ya da dosya yoksa None."""
+    if not os.path.exists(pickle_dosyasi):
+        return None
+    with open(pickle_dosyasi, 'rb') as dosya:
+        ayin_gunleri = pickle.load(dosya)
+    ek_dosya = pickle_dosyasi.replace('.pkl', '_ek.pkl')
+    yardimci_gunler = {}
+    if os.path.exists(ek_dosya):
+        with open(ek_dosya, 'rb') as dosya:
+            yardimci_gunler = pickle.load(dosya)
+    print(f"Dosyadan yüklendi: {len(ayin_gunleri)} gün ({pickle_dosyasi}) + {len(yardimci_gunler)} yardımcı gün")
+    return ayin_gunleri, yardimci_gunler

@@ -1,28 +1,112 @@
-import pickle
+# =============================================================================
+# MODEL-1 AYLIK AKIŞ — NOTEBOOK
+# =============================================================================
+# main.py ile AYNI adımlar, hücre hücre: ara sonuçlara bakmak, ayar denemek için.
+# Bütün sistemi tek komutla çalıştırmak için:  python main.py 2026 12
+#
+# Kod bu dosyada DEĞİL, modüllerde:
+#   veri.py          → veriyi_cek, veriyi_kontrol_et
+#   aylik_cozum.py   → onceki_ay_bilgileri, pickle_adi, ayi_coz, sonucu_kaydet, sonucu_yukle
+#   rapor.py         → ekrana_yazdir, excel_yaz
+#   main.py          → ayarlari_hazirla (bu koşunun ayar değişiklikleri), ELLE_GECE_VARDIYALARI
+#
+# Hücre hücre çalıştır (# %% [HÜCRE N] ile işaretli).
+# =============================================================================
 
-ESKI_PICKLE = 'm1_2026_11_xxxxx_eski.pkl'      # _11 koşusu
-YENI_PICKLE = 'm1_2026_11_yyyyy.pkl'           # yeni sistemin yazdığı (koşuda "pickle dosyası:" satırında)
 
-with open(ESKI_PICKLE, 'rb') as dosya:
-    eski = pickle.load(dosya)
-with open(YENI_PICKLE, 'rb') as dosya:
-    yeni = pickle.load(dosya)
 
-print(f"gün sayısı: eski {len(eski)} · yeni {len(yeni)}")
-fark_sayisi = 0
-# Her gün ve her kuyruk için vardiya atamalarını karşılaştır
-for gun in sorted(set(eski) | set(yeni)):
-    for kuyruk in sorted(set(eski.get(gun) or {}) | set(yeni.get(gun) or {})):
-        eski_atama = (((eski.get(gun) or {}).get(kuyruk) or {}).get('mip_info') or {}).get('assignments') or {}
-        yeni_atama = (((yeni.get(gun) or {}).get(kuyruk) or {}).get('mip_info') or {}).get('assignments') or {}
-        # Yalnız kişisi olan vardiyalar (0 kişilik vardiya fark sayılmasın)
-        eski_atama = {vardiya: kisi for vardiya, kisi in eski_atama.items() if kisi}
-        yeni_atama = {vardiya: kisi for vardiya, kisi in yeni_atama.items() if kisi}
-        if eski_atama != yeni_atama:
-            fark_sayisi += 1
-            farkli_vardiyalar = sorted(vardiya for vardiya in set(eski_atama) | set(yeni_atama)
-                                       if eski_atama.get(vardiya, 0) != yeni_atama.get(vardiya, 0))
-            print(f"  {gun} {kuyruk}: eski {sum(eski_atama.values())} · yeni {sum(yeni_atama.values())} kişi · "
-                  + ', '.join(f"{vardiya} {eski_atama.get(vardiya, 0)}→{yeni_atama.get(vardiya, 0)}"
-                              for vardiya in farkli_vardiyalar[:5]))
-print("✓ atamada fark yok" if fark_sayisi == 0 else f"⚠ {fark_sayisi} gün-kuyrukta fark var")
+
+
+# %% [HÜCRE 1] — Importlar + ay
+import logging
+import sys
+# Model mesajlarını (bilgi / uyarı / hata) notebook'ta göster.
+# Canlıda level=logging.WARNING yapılırsa yalnız uyarılar ve hatalar yazılır.
+logging.basicConfig(level=logging.INFO, format='%(message)s', stream=sys.stdout, force=True)
+
+import aylik_cozum
+import rapor
+import veri
+from main import ayarlari_hazirla, ELLE_GECE_VARDIYALARI, devrik_metni
+from config_unified_v3_12 import kuyruklar
+from weekly_pipeline_unified_v3_12 import aht_tablosunu_yukle
+
+YIL = 2026
+AY = 12
+
+
+
+
+# %% [HÜCRE 2] — Veri çek
+df_forecast, df_aht, vardiya_tablolari, df_onceki = veri.veriyi_cek(YIL, AY)
+
+
+
+
+
+
+# %% [HÜCRE 3] — CONFIG
+# main.py'deki ayarlari_hazirla: config dosyasının kopyası + koşu değişiklikleri.
+# Yalnız bu notebook'ta denemek istediğin değişikliği aşağıya yaz.
+CONFIG = ayarlari_hazirla()
+#CONFIG['kitle']['olcu'] = 'erlang'
+#CONFIG['kitle']['erlang_modu']['erlang_buffer'] = 0.05
+KUYRUKLAR = tuple(kuyruklar(CONFIG))
+
+
+
+
+
+# %% [HÜCRE 4] — AHT yükle + veri kontrolü
+CONFIG['genel']['sub_queues'] = aht_tablosunu_yukle(df_aht, config=CONFIG)
+veri.veriyi_kontrol_et(df_forecast, vardiya_tablolari, df_onceki, CONFIG, YIL, AY)
+
+
+
+
+
+# %% [HÜCRE 5] — Önceki ay: devrik hafta + ayın 1'inin gece sarkanı
+# Outsource gece vardiyaları main.py'deki ELLE_GECE_VARDIYALARI'ndan gelir.
+DEVRIK, GECE_VARDIYALARI, ONCEKI_AY_SON_GUN = aylik_cozum.onceki_ay_bilgileri(
+    df_onceki, YIL, AY, CONFIG, elle_gece_vardiyalari=ELLE_GECE_VARDIYALARI)
+
+
+
+
+
+
+# %% [HÜCRE 6] — Çöz (aynı ayarla daha önce çözüldüyse dosyadan yükle)
+PICKLE_DOSYASI = aylik_cozum.pickle_adi(YIL, AY, CONFIG, DEVRIK, GECE_VARDIYALARI)
+print(f"pickle dosyası: {PICKLE_DOSYASI}")
+kayitli = aylik_cozum.sonucu_yukle(PICKLE_DOSYASI)
+if kayitli is None:
+    sonuc = aylik_cozum.ayi_coz(YIL, AY, df_forecast, vardiya_tablolari, config=CONFIG,
+                                kuyruk_listesi=KUYRUKLAR, onceki_ay_son_gun=ONCEKI_AY_SON_GUN,
+                                verbose=True, devrik=DEVRIK)
+    kayitli = aylik_cozum.sonucu_kaydet(sonuc, YIL, AY, PICKLE_DOSYASI)
+results, results_ek = kayitli          # results: bu ayın günleri · results_ek: sonraki ayın yardımcı günleri
+
+
+
+
+
+
+# %% [HÜCRE 7] — KİTLE — gün gün plan özeti + vardiya planı
+rapor.ekrana_yazdir('kitle', results, YIL, AY)
+
+
+
+
+
+
+
+# %% [HÜCRE 11] — Excel
+# Excel adı pickle ile AYNI ayar izini taşır → hangi Excel hangi koşudan belli.
+# Yardımcı günler Excel'de görünür, Model-2'nin okuduğu pickle'da yok.
+EXCEL_DOSYASI = PICKLE_DOSYASI.replace('m1_', 'vardiya_plani_', 1).replace('.pkl', '.xlsx')
+rapor.excel_yaz({**results, **results_ek}, YIL, AY, CONFIG, kuyruk_listesi=KUYRUKLAR,
+                dosya_adi=EXCEL_DOSYASI, df_forecast=df_forecast,
+                kosu={'pickle': PICKLE_DOSYASI,
+                      'tahmin_buffer': aylik_cozum.tahmin_tamponu_metni(CONFIG),
+                      'onceki_ay_son_gun': ONCEKI_AY_SON_GUN is not None,
+                      'devrik': devrik_metni(DEVRIK)})

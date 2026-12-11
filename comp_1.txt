@@ -1,8 +1,5 @@
-Model-2 · df_onceki — önceki ay çizelgesi (KİŞİ bazlı)										
-Tanecik: 1 satır = agent × gün. Ayın sınır haftası için (11 saat dinlenme, haftalık off, tip kilidi, gece sırası).										
-YENİ istenen: tablo 'onceki_ay_kisi' · gönderen: IT · 1 satır = agent × gün · önceki ayın tamamı (sağdaki mavi başlıklı kolonlar)										
-										
-Kolon	Açıklama / değerler	Veri türü	Örnek değer · nasıl yazılmalı	Dikkat edilmesi gerekenler	Nerede kullanılıyor (model · hücre)	YENİ kolon	YENİ veri türü	YENİ örnek	YENİ kural / açıklama	Kod değişikliği
-agent_user_code	Agent kimliği	metin	'U111111'  · büyük/küçük FARK EDER	—	Model-2 · H3, H8C, H14F, H19E, H28B	agent_user_code	VARCHAR	U111111	—	Hayır
-tarih	Gün	tarih	'2026-11-30' ya da DATE  · DATE tipiyle gelirse sorun yok; METİN gelirse YYYY-AA-GG (gün.ay metni ilk satıra göre ay/gün karışık okunur: '01.12.2026' → 12 Ocak)	En az önceki ayın son ISO haftası.	Model-2 · H8C, H19E	tarih	DATE	2026-11-30	—	Hayır
-vardiya	'09:00-18:00' | off | izin | off_t | off_t2	metin	'09:00-18:00' · 'off' · 'izin' · 'off_t' · gece '00:00-08:00'  · boşluksuz yaz	Gece '00:00-08:00' yazılmalı; '24:00-08:00' 11 saat kuralını bozar → INFEASIBLE.	Model-2 · H8C, H14F, H19E, H20I, H28B	vardiya	VARCHAR	09:00-18:00 · 00:00-08:00 · off · izin · off_t · off_t2	Çalışılan gün vardiya, diğerleri tip	Hayır
+    # Kitle gece (00-06) mola ve kayıp payı — deneme
+    for gun_tipi_adi in ('hafta_ici', 'cumartesi', 'pazar'):
+        for saat in range(0, 7):
+            config['kitle']['gun_tipleri'][gun_tipi_adi]['shrinkage'][saat] = 0.15
+            config['kitle']['gun_tipleri'][gun_tipi_adi]['kapasite_kaybi'][saat] = 0.15

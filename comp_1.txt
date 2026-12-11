@@ -1,3 +1,1913 @@
-for gun_tipi_adi in ('hafta_ici', 'cumartesi', 'pazar'):
-    CONFIG['kitle']['gun_tipleri'][gun_tipi_adi]['shrinkage'][6] = 0.20   # 06:00-06:59
-CONFIG['kitle']['kapsama_gece'] = 6000.0      # kitle gecesinde eksik bırakma cezası (genel 3.000)
+# =============================================================================
+# MODEL-1 — HAFTALIK VARDİYA MODELİ
+# =============================================================================
+# NE YAPAR
+#   Bir haftayı (Pazartesi → Pazar) tek seferde planlar: her kuyruk için her gün
+#   hangi vardiyada kaç kişi çalışacak. Kuyruklar: kitle, gold, yatırım, kurumsal.
+#   Aylık notebook ayı haftalara böler ve her hafta için haftayi_coz() çağırır.
+#
+# NASIL ÇALIŞIR (iki aşama)
+#   1) MIP (matematiksel optimizasyon, PuLP kütüphanesi): "en az kaç kişiyle,
+#      hangi vardiyalarla ihtiyacı karşılarım?" sorusunu çözer. Her kural ya
+#      kesin bir sınırdır (kısıt) ya da bozulursa ceza puanı yazan yumuşak bir
+#      kuraldır. Model toplam ceza + maliyeti en küçük yapan planı seçer.
+#   2) Fazla kadro dağıtımı (MIP'ten sonra, basit aritmetik): MIP'in kullanmadığı
+#      inhouse / part-time kadroyu belirli saat pencerelerine dağıtır.
+#
+# DOSYALAR (hepsi aynı klasörde)
+#   weekly_pipeline_unified_v3_12.py → BU DOSYA: HaftalikModel sınıfı ve haftayi_coz.
+#                                      Notebook yalnız bu dosyayı import eder; diğer
+#                                      dosyalardaki fonksiyonlar buradan da verilir.
+#   vardiya.py         → slotlar, vardiya kapsaması, hafta numarası, kadro, maliyet çarpanı
+#   veri_hazirlama.py  → tahmin → yarım saatlik çağrı tablosu, AHT
+#   ihtiyac.py         → Erlang ve Kap ihtiyacı, eksik cezası, alt kuyruk minimumu
+#   fazla_dagitim.py   → MIP sonrası fazla kadro dağıtımı yardımcıları
+#   ozet.py            → haftalık özet tablosu (ozeti_yazdir)
+#
+# TEMEL KAVRAMLAR
+#   slot        : yarım saatlik zaman dilimi. '09:00' = 09:00-09:30 arası.
+#   ihtiyaç     : bir slotta sahada olması gereken kişi. Erlang formülüyle
+#                 (her çağrı en geç 30 sn içinde açılsın) hesaplanır.
+#   Kap ihtiyacı: iş biriminin ölçüsü: 1 kişi saatte 15 çağrı açar sayılır.
+#   hedef (K)   : 'denge' cezasının her yarım saatte karşılaştırdığı kişi sayısı. Kuyruğun
+#                 ölçü modu ('olcu') seçer: 'kap' → Kap ihtiyacı, 'erlang' → Erlang ihtiyacı ×
+#                 (1 + erlang_buffer). Gece saatlerinde her iki modda Kap.
+#   ayarlar     : bir kuyruğun (ve bir günün) bütün ayarları tek düz sözlükte —
+#                 config_unified_v3_12.ayar(config, kuyruk, gün) üretir.
+#   sarkan      : gece yarısını aşan vardiyanın ertesi güne düşen kısmı
+#                 (ör. 19:00-03:00 vardiyası ertesi günün 00:00-03:00'ünü kapatır).
+#   inhouse     : bankanın kendi çalışanı. Hafta içi 5 gün aynı vardiyada.
+#   outsource   : dış firma çalışanı (yalnız kitle). Her gün ayrı planlanır.
+#   PT          : part-time çalışan.
+#
+# ÇIKTI
+#   haftayi_coz() iki şey döndürür: info_per_day (gün gün plan) ve ozet (haftanın
+#   özeti). info_per_day'in ve ozet'in alan adları Excel'in ve Model-2'nin okuduğu
+#   adlardır; değiştirilirse onlar da bozulur.
+#
+# YENİ KURAL EKLEMEK
+#   1) HaftalikModel'e kural_... adlı bir metot yaz (aşağıdaki kurallara bak)
+#   2) haftayi_coz'da kural listesine bir satır ekle
+#
+# ÇÖZÜCÜYE GİDEN DEĞİŞKEN ADLARI ("xd_…", "sf_…" gibi metinler) bilerek kısa ve
+# değişmeden bırakıldı: PuLP değişkenleri ada göre sıralar; ad değişirse çözücü eşit
+# maliyetli iki plandan farklı birini seçebilir.
+# =============================================================================
+
+import copy                      # sözlüklerin kopyasını almak için
+import logging                   # mesajları log'a yazmak için (print yerine)
+import math                      # yukarı yuvarlama (PT günlük payı)
+import time                      # çözüm süresini ölçmek için
+import pandas as pd              # tablo (DataFrame) işlemleri
+from pulp import (LpProblem, LpMinimize, LpVariable, LpStatus, lpSum, value,
+                  PULP_CBC_CMD)  # optimizasyon modeli: problem, değişken, toplam, çözücü
+
+from config_unified_v3_12 import CONFIG_UNIFIED, gun_tipi, ayar, kuyruklar
+
+# Diğer dosyalardaki fonksiyonlar. Bir kısmını notebook bu dosyadan import ediyor
+# (aht_tablosunu_yukle, yarim_saatlik_cagri_tablosu, gunluk_kisi_ihtiyaci, ozeti_yazdir …);
+# bu yüzden adları burada da kalmalı.
+from vardiya import (GUNUN_SLOTLARI, GUN_KODLARI, GUN_ADLARI, baslangic_saati_duzelt, slot_vardiyada_mi,
+                     baslangic_saati_carpani, vardiya_o_gun_acilabilir_mi, vardiyalarin_acik_gunleri,
+                     gun_kodu, ayin_kacinci_haftasi, vardiya_kapsamalari, part_time_vardiyalari,
+                     gunun_kadrosu, outsource_sinirlari)
+from veri_hazirlama import (aht_tablosunu_yukle, alt_kuyruk_aht, agirlikli_aht,
+                            yarim_saatlik_cagri_tablosu)
+from ihtiyac import (erlang_c_bekleme_olasiligi, ortalama_bekleme_suresi, erlang_kisi_ihtiyaci,
+                     eksik_kisi_cezasi, kap_kisi_ihtiyaci, alt_kuyruk_en_az_kisi,
+                     gunluk_kisi_ihtiyaci)
+from fazla_dagitim import (havuz_icinde_dagit, pencere_paylari, hedefe_gore_ekle,
+                           inhouse_hedefe_gore_dagit)
+from ozet import ozeti_yazdir
+
+# Bu dosyanın mesajları (bilgi, uyarı, hata) bu kaydediciye yazılır.
+# Notebook'ta görünmeleri için HÜCRE 1'de logging.basicConfig(level=logging.INFO, ...) yapılır.
+# Canlıda seviye WARNING yapılırsa yalnız uyarılar ve hatalar yazılır.
+log = logging.getLogger(__name__)
+
+
+# =============================================================================
+# DIŞARIDAN ÇAĞRILAN FONKSİYON
+# =============================================================================
+
+def haftayi_coz(cagri_tablosu, vardiya_tablosu, queue, gunler, config=CONFIG_UNIFIED,
+                sarkan_ilk_gun=None, inhouse_esitlik=True, verbose=True,
+                devrik=None, ertesi_gun=None):
+    """Bir kuyruğun bir haftasını (1-7 gün) planlar.
+
+    cagri_tablosu   : yarım saatlik çağrı tablosu (yarim_saatlik_cagri_tablosu çıktısı)
+    vardiya_tablosu : bu kuyruğun vardiya listesi
+    queue           : kuyruk adı ('kitle', 'gold', 'yatirim', 'kurumsal')
+    gunler          : günler, sıralı ('YYYY-MM-DD'). Ayın ilk/son haftası 7 günden kısa olabilir
+    sarkan_ilk_gun  : {slot: kişi}. Haftanın ilk gününün gece saatlerine bir önceki günden
+                      (bu haftanın dışından) sarkan kişiler. None → yok
+    inhouse_esitlik : True  → hafta içi inhouse toplamı kadroya EŞİT olmak zorunda
+                      False → kadroyu AŞAMAZ ("en az kaç kişi yeter"). Notebook hep False gönderir;
+                              kalan kadroyu MIP'ten sonra dağıtıcı yerleştirir
+    devrik          : {'gunler': [...], 'kaynak_gun': gün, 'vardiya': {(başlangıç, bitiş): kişi}}
+                      Ay Salı-Cuma başlıyorsa ilk haftanın hafta içi günlerinde inhouse,
+                      önceki ayın son gününün vardiya dağılımıyla devam eder (takımlar
+                      hafta ortasında değişmesin). None → normal planlama
+    ertesi_gun      : {'tarih', 'erl': {slot: ihtiyaç}, 'calls': {slot: çağrı}}. Haftanın son
+                      gününden (genelde Pazar) gece yarısını aşan vardiyalar, haftanın dışındaki
+                      ertesi günün (Pazartesi) gece saatlerini de görsün diye. None → kapalı
+
+    Dönüş: (info_per_day, ozet)
+      info_per_day[tarih] → o günün planı (Excel ve Model-2 bu alanları okur)
+      ozet                → haftanın özeti: eksikler, cezalar, hangi kural ne kadar esnedi
+      Çözüm bulunamazsa (None, {'durum', 'sure', 'sol_status', 'kuyruk', 'tarih_aralik'})
+    """
+    gunler = list(gunler)
+    # Gün yoksa çözülecek bir şey yok
+    if not gunler:
+        return {}, None
+
+    model = HaftalikModel(cagri_tablosu, vardiya_tablosu, queue, gunler, config,
+                          sarkan_ilk_gun, inhouse_esitlik, verbose, devrik, ertesi_gun)
+    model.degiskenleri_kur()
+    model.maliyet_ekle()
+    # ---- kurallar (sıra önemli değil ama değiştirmeyin: çözücü eşit maliyetli
+    #      planlardan hangisini seçeceğini kuralların ekleniş sırası da etkileyebilir) ----
+    model.kural_kapsama()               # K1  her yarım saatte ihtiyaç karşılansın
+    model.kural_ertesi_gun()            # K1C haftanın son günü ertesi günün gecesini görsün
+    model.kural_gunluk_rr_dengesi()     # K1B eksik tek güne yığılmasın
+    model.kural_en_az_kisi()            # K2  açılan vardiyada en az N kişi
+    model.kural_sabit_kisi()            # K2C belirli saatte başlayan vardiyada tam N kişi (gold 00:00 = 1)
+    model.kural_vardiya_acma()          # K2B açılan her vardiyaya sabit ceza
+    model.kural_kadro()                 # K3  hafta içi inhouse kadroyu aşmasın
+    model.kural_devrik()                # K3D devrik hafta: önceki ayın dağılımı
+    model.kural_takim_kapasitesi()      # K3B günlük modda takım kapasitesi (bugün kullanılmıyor)
+    model.kural_outsource()             # K4  outsource günlük ve haftalık sınırlar
+    model.kural_oran_bandi()            # K5  hafta sonu outsource oranı
+    model.kural_part_time()             # K6  part-time
+    model.kural_inhouse_outsource_dengesi()   # K7  inhouse / outsource dengesi
+    model.kural_yayma()                 # K8  kişiler tek vardiyaya yığılmasın
+    # Çözüm bulunamazsa plan yazılmaz; hatanın özeti döner
+    if not model.coz():
+        return None, model.hata_ozeti
+    model.sonuclari_topla()
+    model.fazla_kadroyu_dagit()
+    return model.info_per_day, model.ozet()
+
+
+# =============================================================================
+# HAFTALIK MODEL
+# =============================================================================
+# Bir haftanın bütün parçalarını tek nesnede toplar. Kurallar aynı bilgileri
+# (vardiyalar, günler, ihtiyaç, model değişkenleri) ortak kullandığı için bunlar
+# self.<ad> olarak saklanır; her kural kendi metodunda kısa ve ayrı durur.
+#
+# Önemli ortak bilgiler (self.…):
+#   queue, gunler, config          → kuyruk, haftanın günleri, bütün ayarlar
+#   ayarlar                        → kuyruğun ayarları (genel + kuyruk + seçili mod)
+#   gun_ayarlari[gün]              → o günün ayarları (ayarlar + o günün gün tipi bloğu)
+#   olcu                           → 'kap' ya da 'erlang' (denge hedefinin ölçüsü)
+#   kapsama                        → {vardiya: kapsadığı slotlar, şirket, açılabildiği günler}
+#   inhouse_vardiyalar / outsource_vardiyalar / pt_vardiyalar → şirket tipine göre vardiya listeleri
+#   gunun_tipi, hafta_ici_gunleri, hafta_sonu_gunleri         → gün tipleri
+#   ihtiyac[gün][slot]             → gereken kişi (Erlang)
+#   cagri[gün][slot]               → çağrı
+#   problem, maliyetler            → optimizasyon problemi ve amaç fonksiyonunun parçaları
+#   kisi_hafta_ici, kisi_gun, acik_hafta_ici, acik_gun, acik_hafta → karar değişkenleri
+#   kisi_degiskeni(vardiya, gün)   → o gün o vardiyadaki kişi (model değişkeni)
+# =============================================================================
+
+class HaftalikModel:
+    """Bir kuyruğun bir haftalık modeli: kurulur, kurallar eklenir, çözülür, sonuç toplanır.
+
+    SINIF NEDİR, self NEDİR
+      Sınıf, birbirine ait bilgileri ve bu bilgilerle çalışan fonksiyonları (metot)
+      bir arada tutan bir kalıptır. haftayi_coz her hafta bu kalıptan bir model
+      üretir: model = HaftalikModel(...).
+      self → "bu haftanın modeli". self.gunler bu haftanın günleri, self.problem bu haftanın
+      optimizasyon problemi, self.maliyetler bu haftanın maliyet/ceza listesidir. Bir metot
+      self.x = ... yazınca o bilgi modele kaydedilir ve diğer metotlar da okuyabilir.
+
+    METOT SIRASI (haftayi_coz bu sırayla çağırır)
+      __init__              → girdileri saklar, vardiyaları / ihtiyacı / ayarları hazırlar
+      degiskenleri_kur      → "hangi vardiyada kaç kişi" değişkenleri
+      maliyet_ekle          → kişi maliyetleri
+      kural_...             → kurallar (K1 … K8), her biri ayrı metot
+      coz                   → çözücüyü çalıştırır
+      sonuclari_topla       → çözümden gün gün plan (self.info_per_day)
+      fazla_kadroyu_dagit   → MIP sonrası kalan kadroyu dağıtır
+      ozet                  → haftanın özeti
+
+    MODEL İFADESİ: "problem += a + b >= 5" gibi satırlar modele bir kural (kısıt) ekler;
+    "maliyetler.append(degisken * ceza)" satırları amaç fonksiyonuna bir maliyet ekler.
+    Model çözülürken bütün kısıtlar sağlanır ve maliyetler toplamı en küçük yapılır.
+    """
+
+    # =====================================================================
+    # HAZIRLIK — model kurulmadan önceki bütün bilgiler
+    # =====================================================================
+    def __init__(self, cagri_tablosu, vardiya_tablosu, queue, gunler, config,
+                 sarkan_ilk_gun, inhouse_esitlik, verbose, devrik, ertesi_gun):
+        """Argümanların anlamı haftayi_coz'daki gibi."""
+        # Girdileri modele kaydet
+        self.cagri_tablosu = cagri_tablosu
+        self.queue = queue
+        self.gunler = gunler
+        self.config = config
+        self.sarkan_ilk_gun = sarkan_ilk_gun
+        self.inhouse_esitlik = inhouse_esitlik
+        self.verbose = verbose
+        self.devrik = devrik
+        self.ertesi_gun = ertesi_gun
+        # Kuyruğun ayarları (genel + kuyruk bölümü + seçili mod bloğu), tek düz sözlük
+        self.ayarlar = ayar(config, queue)
+        self.olcu = self.ayarlar['_olcu']             # 'kap' ya da 'erlang'
+
+        self.vardiyalari_hazirla(vardiya_tablosu)
+        self.devrik_hazirla()
+        # Vardiyaları şirket tipine göre ayır (listeler vardiya anahtarı tutar)
+        self.inhouse_vardiyalar = [vardiya for vardiya in self.kapsama
+                                   if self.kapsama[vardiya]['company'] == self.inhouse_degeri]
+        self.outsource_vardiyalar = [vardiya for vardiya in self.kapsama
+                                     if self.kapsama[vardiya]['company'] == self.outsource_degeri]
+        self.pt_vardiyalar = list(self.pt_kapsama.keys())
+
+        # ---- gün tipleri ----
+        self.gunun_tipi = {gun: gun_tipi(gun) for gun in gunler}       # {gün: 'hafta_ici' / 'cumartesi' / 'pazar'}
+        self.hafta_ici_gunleri = [gun for gun in gunler if self.gunun_tipi[gun] == 'hafta_ici']
+        self.hafta_sonu_gunleri = [gun for gun in gunler if self.gunun_tipi[gun] != 'hafta_ici']
+        # ---- her günün ayarları: kuyruk ayarları + o günün gün tipi bloğu (mola payı, en az kişi, maliyet …) ----
+        self.gun_ayarlari = {gun: ayar(config, queue, gun) for gun in gunler}
+
+        self.ihtiyaci_hazirla()
+        self.dengeyi_hazirla()
+
+        # ---- alt kuyruk minimumları (yalnız inhouse / yalnız outsource alt kuyrukları) ----
+        self.en_az_inhouse, self.en_az_outsource = {}, {}   # [gün][slot] → o şirket tipinden en az kişi
+        for gun in gunler:
+            inhouse_minimumu, outsource_minimumu = alt_kuyruk_en_az_kisi(
+                cagri_tablosu, queue, gun, self.ihtiyac[gun], self.gun_ayarlari[gun])
+            self.en_az_inhouse[gun] = inhouse_minimumu or {}
+            self.en_az_outsource[gun] = outsource_minimumu or {}
+
+        # ---- sabit kişi kuralı (K2C; fazla dağıtımı ve özet de kullanır) ----
+        # kuyruğun gece.sabit_kisi'si: {başlangıç saati: {'kisi', 'ceza'}}; yazılmamışsa kural yok
+        self.sabit_kisi_kurali = (self.ayarlar.get('gece') or {}).get('sabit_kisi') or {}
+
+        # =================================================================
+        # MODEL: problem ve amaç fonksiyonu
+        # =================================================================
+        # problem    → optimizasyon problemi ("en küçük yap" türünde)
+        # maliyetler → amaç fonksiyonunun parçaları (maliyetler + cezalar). Çözmeden önce
+        #              toplanıp probleme "bunu en küçük yap" diye verilir.
+        self.problem = LpProblem(f"W_{queue}_{gunler[0]}", LpMinimize)
+        self.maliyetler = []
+
+    def vardiyalari_hazirla(self, vardiya_tablosu):
+        """Her vardiya hangi slotları kapsıyor, hangi günlerde açılabiliyor (part-time dahil)."""
+        ayarlar = self.ayarlar
+        kolon = ayarlar['shift_columns']               # vardiya tablosu kolon adları
+        sirket_degeri = ayarlar['company']             # şirket tipi → tablodaki değer
+        self.inhouse_degeri = sirket_degeri['inhouse']['shift_value']       # 'inhouse'
+        self.outsource_degeri = sirket_degeri['outsource']['shift_value']   # 'outsource'
+
+        # Bu kuyrukta çalışabilen şirket tiplerinin vardiyaları (gold: yalnız inhouse)
+        izinli_degerler = [sirket_degeri[sirket]['shift_value'] for sirket in ayarlar['companies']]
+        izinli_vardiyalar = vardiya_tablosu[vardiya_tablosu[kolon['company']].isin(izinli_degerler)].copy()
+
+        self.kapsama = vardiya_kapsamalari(izinli_vardiyalar, ayarlar)        # {vardiya: kapsama bilgisi}
+        self.gunun_kodu = {gun: gun_kodu(gun) for gun in self.gunler}       # {'2026-11-09': 'Mon', ...}
+        acik_gunler = vardiyalarin_acik_gunleri(izinli_vardiyalar, gun_kodlari=list(GUN_KODLARI))
+        # Her vardiyaya açılabildiği günleri ekle (tabloda yoksa her gün)
+        for anahtar, bilgi in self.kapsama.items():
+            bilgi['available_days'] = acik_gunler.get(anahtar, set(GUN_KODLARI))
+
+        # Part-time vardiyaları da aynı sözlüğe eklenir (her gün açılabilir)
+        self.pt_kapsama = part_time_vardiyalari(ayarlar)
+        self.pt_kisi_sayisi = int(ayarlar.get('part_time_count', 0) or 0)
+        # Kuyruğun PT'si yoksa PT vardiyaları hiç kurulmaz
+        if self.pt_kisi_sayisi <= 0:
+            self.pt_kapsama = {}
+        self.kapsama.update(self.pt_kapsama)
+        for anahtar in self.pt_kapsama:
+            self.kapsama[anahtar]['available_days'] = set(GUN_KODLARI)
+
+    def devrik_hazirla(self):
+        """DEVRİK HAFTA: ilk haftanın hafta içi günleri önceki ayın planıyla devam eder.
+
+        Ay Salı-Cuma arasında başlıyorsa Model-2 o hafta önceki ayın takım düzeniyle
+        devam ediyor. Bu yüzden Model-1 de inhouse'u önceki ayın son gününün vardiya
+        dağılımına bağlar (kural_devrik). Önceki planda olup bu kuyruğun vardiya
+        listesinde olmayan bir saat varsa (ör. 12:00-21:00) yalnız o günler için geçici
+        bir inhouse vardiyası açılır. Outsource ve PT serbesttir.
+
+        GİRDİ (self.devrik, notebook'taki devrik_dagilim üretir). Örnek: ay 2 Aralık Çarşamba başlıyor:
+          {'gunler':     ['2026-12-02', '2026-12-03', '2026-12-04'],   # ayın 1'i .. ilk Cuma
+           'kaynak_gun': '2026-11-30',                                 # önceki ayın son günü
+           'vardiya':    {('08:00', '17:00'): 12, ('12:00', '21:00'): 3, ...}}   # (başlangıç, bitiş): kişi
+          Ay Pazartesi / Cumartesi / Pazar başlıyorsa notebook devrik=None gönderir.
+
+        ÇIKTI (self.devrik_bilgisi). Devrik yoksa None; varsa:
+          {'gunler': ['2026-12-02', ...],      # BU haftadaki devrik günler
+           'kaynak': '2026-11-30',
+           'hedef':  {'V08_17_inhouse': 12, 'DV_1200_2100': 3},   # vardiya anahtarı → önceki aydaki kişi
+           'yeni':   ['DV_1200_2100']}         # listede olmadığı için geçici açılan vardiyalar
+        kural_devrik ve kural_en_az_kisi bunu okur.
+        """
+        devrik, kapsama = self.devrik, self.kapsama
+        self.devrik_bilgisi = None                     # varsayılan: devrik yok → hafta normal planlanır
+
+        # (1) Devrik bilgisi gelmemişse ya da içinde vardiya dağılımı yoksa hiçbir şey yapılmaz
+        if not (devrik and devrik.get('vardiya')):
+            return
+
+        # (2) Bu haftanın günlerinden hangileri devrik gün? Notebook devrik bilgisini ayın
+        #     BÜTÜN haftalarına gönderir; yalnız ilk haftanın günleri listede olduğu için
+        #     2., 3. … haftalarda bu liste boş çıkar. Hafta sonu günleri alınmaz.
+        devrik_gunleri = [gun for gun in self.gunler
+                          if gun in set(devrik.get('gunler') or []) and gun_tipi(gun) == 'hafta_ici']
+        if not devrik_gunleri:
+            return
+
+        bilgi = {'gunler': devrik_gunleri, 'kaynak': devrik.get('kaynak_gun'), 'hedef': {}, 'yeni': []}
+
+        # (3) Bu kuyruğun inhouse vardiyalarını SAATLERİNDEN bulmak için sözlük:
+        #       {('08:00', '17:00'): 'V08_17_inhouse', ('19:00', '03:00'): 'V19_03_inhouse', ...}
+        #     Önceki ayın planında vardiya adı değil saatler var; eşleştirme saatle yapılır.
+        #     Saatler '24:00' / '00:00' gibi farklı yazılmış olabilir; ikisi de düzeltilir.
+        saatten_vardiyaya = {(baslangic_saati_duzelt(kapsama[vardiya]['start']),
+                              baslangic_saati_duzelt(kapsama[vardiya]['end'])): vardiya
+                             for vardiya in kapsama if kapsama[vardiya]['company'] == self.inhouse_degeri}
+
+        # (4) Önceki ayın her vardiyası için: bu kuyrukta karşılığı hangi vardiya?
+        for (baslangic, bitis), onceki_kisi in sorted(devrik['vardiya'].items()):
+            if int(onceki_kisi) <= 0:
+                continue                               # kimsenin çalışmadığı vardiya atlanır
+
+            # (4a) Aynı saatli vardiya bu kuyruğun listesinde var mı? Yoksa None.
+            vardiya = saatten_vardiyaya.get((baslangic_saati_duzelt(baslangic), baslangic_saati_duzelt(bitis)))
+
+            # (4b) Yoksa GEÇİCİ vardiya aç: önceki ayda 12:00-21:00 çalışıldıysa ama vardiya
+            #      listesinde 12:00-21:00 yoksa, yalnız devrik günler için eklenir.
+            #      Böylece o kişiler kaybolmaz, aynı saatte çalışmaya devam eder.
+            if vardiya is None:
+                vardiya = f"DV_{baslangic.replace(':', '')}_{bitis.replace(':', '')}"   # ör. 'DV_1200_2100'
+                # Geçici vardiyanın slotları, vardiya_kapsamalari ile aynı yöntemle
+                butun_slotlar = [slot for slot in GUNUN_SLOTLARI if slot_vardiyada_mi(slot, baslangic, bitis)]
+                duzeltilmis_baslangic = baslangic_saati_duzelt(baslangic)
+                kapsama[vardiya] = {
+                    'shift': vardiya, 'company': self.inhouse_degeri, 'start': baslangic, 'end': bitis,
+                    'slots': [slot for slot in butun_slotlar if slot >= duzeltilmis_baslangic],    # aynı gün
+                    'slots_d1': [slot for slot in butun_slotlar if slot < duzeltilmis_baslangic],  # ertesi gün
+                    'slots_full': butun_slotlar,
+                    # yalnız devrik günlerde açılabilir ({'Wed', 'Thu', 'Fri'} gibi)
+                    'available_days': {self.gunun_kodu[gun] for gun in devrik_gunleri}}
+                bilgi['yeni'].append(vardiya)
+
+            # (4c) Hedef: bu vardiyada önceki ayın kişi sayısı. Toplanarak yazılır, çünkü iki
+            #      farklı yazım ('24:00-08:00' ve '00:00-08:00') aynı vardiyaya düşebilir.
+            bilgi['hedef'][vardiya] = bilgi['hedef'].get(vardiya, 0) + int(onceki_kisi)
+
+        # (5) Hazırlanan bilgiyi modele kaydet; kurallar buradan okur
+        self.devrik_bilgisi = bilgi
+
+    def ihtiyaci_hazirla(self):
+        """İhtiyaç (Erlang), gece "en az 1 kişi" tabanı ve çağrı sayıları."""
+        self.ihtiyac = gunluk_kisi_ihtiyaci(self.cagri_tablosu, self.queue, self.gunler, self.config)
+
+        # ---- GECE "EN AZ 1 KİŞİ" (genel 'ihtiyac_taban') ----
+        # Tahminde çağrı olmasa da gece hat açık; 00:00-08:00 arası ihtiyaç en az 'kisi'
+        # (bugün 1) olur. Büyükse dokunulmaz. Bütün kuyruklar ve günler için.
+        taban = self.ayarlar.get('ihtiyac_taban') or {}
+        taban_kisi = taban.get('kisi', 0)              # tek sayı ya da {kuyruk: kişi}
+        self.taban_kisi = int((taban_kisi.get(self.queue, 0) if isinstance(taban_kisi, dict) else taban_kisi) or 0)
+        self.taban_baslangic, self.taban_bitis = taban.get('saat', ('00:00', '08:00'))
+        if self.taban_kisi > 0:
+            # Taban saatlerindeki her slotta ihtiyaç tabanın altındaysa tabana çek
+            for gun in self.gunler:
+                for slot in GUNUN_SLOTLARI:
+                    if (self.taban_baslangic <= slot < self.taban_bitis
+                            and self.ihtiyac[gun].get(slot, 0) < self.taban_kisi):
+                        self.ihtiyac[gun][slot] = self.taban_kisi
+
+        # ---- çağrı sayıları (Kap ölçüsü için) ----
+        toplam_kolonu = f"{self.queue}_total"
+        self.cagri = {}                                # cagri[gün][slot] → çağrı
+        for gun in self.gunler:
+            gunun_satirlari = self.cagri_tablosu[self.cagri_tablosu['data_date'] == pd.to_datetime(gun)]
+            if toplam_kolonu in gunun_satirlari.columns:
+                self.cagri[gun] = {slot: float(cagri or 0)
+                                   for slot, cagri in zip(gunun_satirlari['slot_30'], gunun_satirlari[toplam_kolonu])}
+            else:
+                self.cagri[gun] = {}
+
+    def taban_hedef(self, slot):
+        """Çağrısız gece slotunda Kap ihtiyacı yerine taban kişi (yoksa None).
+
+        Çağrı 0 olunca Kap ihtiyacı hesaplanamıyor; o zaman sahadaki fazla kişi hiç
+        cezalanmıyordu (ör. 04:00'te 2 kişi bedava bekliyordu). Taban saatindeysek
+        hedef = taban kişi kabul edilir."""
+        if self.taban_kisi > 0 and self.taban_baslangic <= slot < self.taban_bitis:
+            return self.taban_kisi
+        return None
+
+    # =====================================================================
+    # DENGE (kuyruğun 'denge' ayarı) — kural_kapsama içinde her slot için kurulur
+    # =====================================================================
+    # Her yarım saatte sahadaki kişinin hedef K'dan sapması kademeli cezalanır:
+    # biraz sapma ucuz, çok sapma pahalı. K'yı ölçü modu seçer (hedef_kisi). Örnek alt kademeler
+    # [(0.02, 10), (0.10, 200), (None, 1500)]: hedefin %2'sine kadar eksik kişi-slot
+    # başı 10, %2-10 arası 200, daha fazlası 1500. Üst kademeler fazla için aynısı.
+    #
+    # GÜN / SAAT KURALLARI (denge['kurallar']): bir gün + saat aralığında kademe cezalarını çarpar
+    #   {'gunler': (...), 'start': '09:00', 'end': '16:00', 'alt_carpan': 3.0, 'ust_carpan': 0.5}
+    #   ya da 'alt' / 'ust' ile kademeleri tamamen değiştirir.
+    #   gunler: 'hepsi' · gün tipi ('hafta_ici'/'cumartesi'/'pazar') · gün adı ('Pzt'…'Pzr') · ayın günü (1, 15)
+    #   Birden çok kural tutarsa çarpanlar birbiriyle çarpılır; kademe listesi sonuncusunun olur.
+    def dengeyi_hazirla(self):
+        """Denge ayarlarını (kuyruğun 'denge' bölümü) okur.
+
+        Denge: her slotta sahadaki kişi hedef K'ya yakın olsun; altında ve üstünde kalan
+        kademeli cezalandırılır (denge_cezasi_kur). denge_acik False ise bu kural hiç kurulmaz.
+        """
+        self.denge = self.ayarlar.get('denge') or {}   # bu kuyruğun denge ayarları
+        self.denge_acik = bool(self.denge.get('enabled', False))
+        self.gece_baslangic, self.gece_bitis = self.denge.get('gece_saat', ('00:00', '07:00'))
+        self.denge_degiskenleri = {}   # (gün, slot) → {'alt': eksik değişkenleri, 'ust': fazla değişkenleri, 'K': hedef}
+        self.denge_kurallari = list(self.denge.get('kurallar') or [])
+        # Erlang modunda hedef = Erlang ihtiyacı × (1 + buffer); Kap modunda okunmaz
+        self.erlang_buffer = float(self.ayarlar.get('erlang_buffer', 0.0) or 0.0)
+
+    def hedef_kisi(self, cagri, erlang_ihtiyaci, slot, gunun_ayarlari, taban=True):
+        """Bir yarım saatin denge hedefi K (kişi, ondalıklı) ya da None.
+
+        cagri          : o yarım saatin çağrısı
+        erlang_ihtiyaci: o yarım saatin Erlang ihtiyacı (kişi)
+        gunun_ayarlari : o günün ayarları (Kap ölçüsü için kapasite kaybı vb.)
+        taban          : True → hedef bulunamazsa gece tabanı kişisi (taban_hedef) kullanılır
+        Kural:
+          Kap modu ya da gece saati (denge.gece_saat) → Kap ihtiyacı = çağrı ÷ (15/2 × (1 − kayıp))
+          Erlang modu, gündüz                         → Erlang ihtiyacı × (1 + erlang_buffer)
+        MIP'teki denge cezası ve fazla dağıtıcısı (kap_dengeli) AYNI hedefi kullanır; ikisi
+        farklı ölçüye bakarsa birbirine ters çalışır.
+        """
+        if self.olcu == 'kap' or self.gece_baslangic <= slot < self.gece_bitis:
+            hedef = kap_kisi_ihtiyaci(cagri, slot, gunun_ayarlari)
+        elif erlang_ihtiyaci and erlang_ihtiyaci > 0:
+            hedef = erlang_ihtiyaci * (1.0 + self.erlang_buffer)
+        else:
+            hedef = None
+        # Hedef bulunamadıysa (çağrısız gece slotu) taban kişi
+        if not hedef and taban:
+            hedef = self.taban_hedef(slot)
+        return hedef
+
+    def denge_kurali_tutuyor_mu(self, kural, gun, slot):
+        """Denge kuralı bu günün bu slotuna uyuyor mu?"""
+        tarih = pd.to_datetime(gun)
+        kuralin_gunleri = set(kural.get('gunler') or ('hepsi',))
+        # Gün tutar: 'hepsi' ya da gün tipi ya da Türkçe gün adı ya da ayın günü listede
+        gun_tutuyor = ('hepsi' in kuralin_gunleri or gun_tipi(gun) in kuralin_gunleri
+                       or GUN_ADLARI[tarih.weekday()] in kuralin_gunleri or tarih.day in kuralin_gunleri)
+        # Saat tutar: slot kuralın [başlangıç, bitiş) aralığında
+        return gun_tutuyor and kural.get('start', '00:00') <= slot < kural.get('end', '24:00')
+
+    def denge_kademeleri(self, gun, slot):
+        """Bu gün + slot için (alt kademeler, üst kademeler); kural çarpanları uygulanmış.
+        Her kademe (sınır, ceza); sınır None → sınırsız son kademe."""
+        alt_kademeler = list(self.denge.get('alt') or [])
+        ust_kademeler = list(self.denge.get('ust') or [])
+        alt_carpan = ust_carpan = 1.0
+        # Tutan her kural kademeleri değiştirebilir ve cezaları çarpar
+        for kural in self.denge_kurallari:
+            if not self.denge_kurali_tutuyor_mu(kural, gun, slot):
+                continue
+            if kural.get('alt'):
+                alt_kademeler = list(kural['alt'])
+            if kural.get('ust'):
+                ust_kademeler = list(kural['ust'])
+            alt_carpan *= float(kural.get('alt_carpan', 1.0))
+            ust_carpan *= float(kural.get('ust_carpan', 1.0))
+        return ([(sinir, float(ceza) * alt_carpan) for sinir, ceza in alt_kademeler],
+                [(sinir, float(ceza) * ust_carpan) for sinir, ceza in ust_kademeler])
+
+    def denge_cezasi_kur(self, etiket, sahadaki, hedef, gece, gun=None, slot=None):
+        """Bir slot için denge cezasını modele ekler.
+
+        sahadaki : o slotta sahadaki kişi (model ifadesi)
+        hedef    : hedef kişi (ondalıklı; hedef_kisi)
+        gece     : True → gece penceresi; fazla kişi ilk kişiden itibaren gece_ust cezası alır
+        Kural: sahadaki − hedef = Σ fazla kademeleri − Σ eksik kademeleri.
+        Her kademe değişkeni en fazla (kademe sınırı − önceki sınır) × hedef olabilir;
+        model önce ucuz kademeyi doldurur. Dönüş: (eksik değişkenleri, fazla değişkenleri)
+        """
+        eksik_kademeleri, fazla_kademeleri = [], []
+        if gun is not None:
+            alt_liste, ust_liste = self.denge_kademeleri(gun, slot)
+        else:
+            alt_liste, ust_liste = self.denge.get('alt') or [], self.denge.get('ust') or []
+        # Önce eksik ('a') sonra fazla ('u') tarafının kademeleri kurulur
+        for yon, kademeler, degiskenler in (('a', alt_liste, eksik_kademeleri), ('u', ust_liste, fazla_kademeleri)):
+            onceki_sinir = 0.0
+            for kademe_no, (sinir, ceza) in enumerate(kademeler):
+                kademe = LpVariable(f"kd{yon}{kademe_no}_{etiket}", lowBound=0, cat='Continuous')
+                # Kademenin genişliği: (bu sınır − önceki sınır) × hedef kişi; son kademe sınırsız
+                if sinir is not None:
+                    self.problem.addConstraint(kademe <= (float(sinir) - onceki_sinir) * hedef)
+                    onceki_sinir = float(sinir)
+                kademe_cezasi = float(ceza)
+                # Gece fazlası: ilk kişiden itibaren en az gece_ust cezası
+                if yon == 'u' and gece and self.denge.get('gece_ust') is not None:
+                    kademe_cezasi = max(kademe_cezasi, float(self.denge['gece_ust']))
+                self.maliyetler.append(kademe * kademe_cezasi)
+                degiskenler.append(kademe)
+        # Sahadaki ile hedef arasındaki fark kademelere dağıtılır
+        self.problem.addConstraint(sahadaki - hedef == lpSum(fazla_kademeleri) - lpSum(eksik_kademeleri))
+        return eksik_kademeleri, fazla_kademeleri
+
+    # =====================================================================
+    # KARAR DEĞİŞKENLERİ: modelin karar verdiği sayılar
+    # =====================================================================
+    def degiskenleri_kur(self):
+        """Kişi ve açık/kapalı değişkenlerini ve büyük sayı sınırını kurar."""
+        gunler, inhouse = self.gunler, self.inhouse_vardiyalar
+        # buyuk_sayi[gün] → bir vardiyada olabilecek en fazla kişi ("big-M"). Açık/kapalı
+        # bağlantısında kullanılır: kişi ≤ büyük sayı × açık (kapalıysa 0, açıksa sınırsız sayılır).
+        self.buyuk_sayi = {}
+        for gun in gunler:
+            kadro = gunun_kadrosu(self.ayarlar.get('kadro_inhouse', {}), gun)
+            self.buyuk_sayi[gun] = max(50, int(kadro or 0) + 50)
+
+        # HAFTA DÜZENİ
+        #   inhouse_mod 'sabit'  : hafta içi her inhouse vardiyada Pzt-Cum AYNI kişi (bugünkü ayar)
+        #               'gunluk' : vardiyalar hafta boyu aynı, kişi sayısı günden güne değişebilir
+        #   outsource.ortak_set  : outsource hafta içi aynı vardiya setiyle çalışır, kişi günlük değişir
+        #   outsource.gunluk_esit: True → hafta içi outsource her gün ~eşit; False → MIP ihtiyaca göre böler
+        outsource_ayarlari = self.ayarlar.get('outsource') or {}
+        self.hafta_duzeni = {'inhouse_mod': self.ayarlar.get('inhouse_mod', 'sabit'),
+                             'inhouse_surplus': self.ayarlar.get('inhouse_surplus', True),
+                             'outsource_ortak_set': outsource_ayarlari.get('ortak_set', False),
+                             'outsource_gunluk_esit': outsource_ayarlari.get('gunluk_esit', True)}
+        self.inhouse_gunluk_mod = (bool(self.hafta_ici_gunleri)
+                                   and self.hafta_duzeni.get('inhouse_mod', 'sabit') == 'gunluk')
+        self.outsource_ortak_set = (bool(self.hafta_ici_gunleri)
+                                    and bool(self.hafta_duzeni.get('outsource_ortak_set', False)))
+
+        # kisi_hafta_ici[vardiya] → HAFTA İÇİ inhouse kişi (5 gün için TEK sayı; 'sabit' modda)
+        # acik_hafta_ici[vardiya] → o vardiya hafta içi açık mı (0 / 1)
+        hafta_ici_tek_degisken = self.hafta_ici_gunleri and not self.inhouse_gunluk_mod
+        self.kisi_hafta_ici = ({vardiya: LpVariable(f"xw_{vardiya}", lowBound=0, cat='Integer') for vardiya in inhouse}
+                               if hafta_ici_tek_degisken else {})
+        self.acik_hafta_ici = ({vardiya: LpVariable(f"yw_{vardiya}", cat='Binary') for vardiya in inhouse}
+                               if hafta_ici_tek_degisken else {})
+
+        # Gün gün karar verilen (vardiya, gün) çiftleri: hafta sonu inhouse, outsource, PT
+        # (hafta içi inhouse yukarıda tek sayıyla temsil ediliyor)
+        self.gunluk_karar_ciftleri = []
+        for gun in gunler:
+            kod = self.gunun_kodu[gun]                 # 'Mon' …
+            for vardiya in self.kapsama:
+                if kod not in self.kapsama[vardiya]['available_days']:
+                    continue                           # vardiya bu gün açılamaz
+                if vardiya in inhouse and self.gunun_tipi[gun] == 'hafta_ici' and not self.inhouse_gunluk_mod:
+                    continue                           # hafta içi tek sayıyla temsil ediliyor
+                self.gunluk_karar_ciftleri.append((vardiya, gun))
+        # kisi_gun[(vardiya, gün)] → o gün o vardiyada kaç kişi (tam sayı)
+        self.kisi_gun = {(vardiya, gun): LpVariable(f"xd_{vardiya}_{gun}", lowBound=0, cat='Integer')
+                         for vardiya, gun in self.gunluk_karar_ciftleri}
+
+        # acik_gun[(vardiya, gün)] → o gün o vardiya açık mı (0 / 1)
+        # acik_hafta[vardiya]      → ortak sette haftalık tek açık/kapalı (acik_gun onu gösterir)
+        self.acik_hafta = {}
+        self.acik_gun = {}
+        for vardiya, gun in self.gunluk_karar_ciftleri:
+            if self.ortak_acik_kapali_mi(vardiya, gun):
+                # Ortak sette hafta içi bütün günler aynı açık/kapalı değişkenini paylaşır
+                if vardiya not in self.acik_hafta:
+                    self.acik_hafta[vardiya] = LpVariable(f"yh_{vardiya}", cat='Binary')
+                self.acik_gun[(vardiya, gun)] = self.acik_hafta[vardiya]
+            else:
+                self.acik_gun[(vardiya, gun)] = LpVariable(f"yd_{vardiya}_{gun}", cat='Binary')
+
+    def ortak_acik_kapali_mi(self, vardiya, gun):
+        """Bu (vardiya, gün) için açık/kapalı bilgisi haftalık ORTAK mı (hafta içi her gün aynı)?"""
+        if self.gunun_tipi[gun] != 'hafta_ici':
+            return False
+        # Günlük moddaki inhouse ya da ortak setteki outsource vardiyası
+        return ((vardiya in self.inhouse_vardiyalar and self.inhouse_gunluk_mod)
+                or (vardiya in self.outsource_vardiyalar and self.outsource_ortak_set))
+
+    def kisi_degiskeni(self, vardiya, gun):
+        """Vardiyada o gün kaç kişi (model değişkeni).
+
+        Hafta içi inhouse → kisi_hafta_ici[vardiya] (5 günde aynı), diğerleri → kisi_gun[(vardiya, gün)].
+        O gün bu vardiya yoksa 0 (sayı) döner; aşağıda "isinstance(..., int)" bu
+        sıfırları ayıklamak için kullanılır.
+        """
+        if vardiya in self.inhouse_vardiyalar and self.gunun_tipi[gun] == 'hafta_ici' and not self.inhouse_gunluk_mod:
+            return self.kisi_hafta_ici.get(vardiya, 0)
+        return self.kisi_gun.get((vardiya, gun), 0)
+
+    # =====================================================================
+    # MALİYET: her kişiye küçük bir maliyet (vardiyanın başlangıç saati çarpanıyla)
+    # =====================================================================
+    def maliyet_ekle(self):
+        """Kişi maliyeti cezalara göre çok küçüktür. Model gereksiz kişi koymasın ve
+        pahalı saatleri (ör. hafta içi 07:00 inhouse ×400) tercih etmesin diye var."""
+        for gun in self.gunler:
+            gunun_ayarlari = self.gun_ayarlari[gun]    # kişi maliyeti, başlangıç çarpanı …
+            for vardiya in self.kapsama:
+                kisi = self.kisi_degiskeni(vardiya, gun)
+                if isinstance(kisi, int):
+                    continue                           # o gün bu vardiya yok
+                # Birim maliyet ve şirket tipi (PT inhouse fiyatıyla)
+                if vardiya in self.pt_vardiyalar or vardiya in self.inhouse_vardiyalar:
+                    birim_maliyet, sirket = gunun_ayarlari['cost_inhouse'], 'inhouse'
+                else:
+                    birim_maliyet, sirket = gunun_ayarlari.get('cost_outsource', 1.0), 'outsource'
+                carpan = baslangic_saati_carpani(gunun_ayarlari, sirket, self.kapsama[vardiya]['start'])
+                # Hafta içi inhouse tek değişken 5 günü temsil ediyor: maliyet yalnız
+                # haftanın ilk hafta içi gününde, gün sayısıyla çarpılarak bir kez eklenir
+                hafta_ici_tek = (vardiya in self.inhouse_vardiyalar and self.gunun_tipi[gun] == 'hafta_ici'
+                                 and not self.inhouse_gunluk_mod)
+                if hafta_ici_tek and gun != self.hafta_ici_gunleri[0]:
+                    continue
+                gun_sayisi_kati = len(self.hafta_ici_gunleri) if hafta_ici_tek else 1
+                self.maliyetler.append(kisi * (birim_maliyet * carpan * gun_sayisi_kati))
+
+    # =====================================================================
+    # KURALLAR
+    # =====================================================================
+
+    def kural_kapsama(self):
+        """K1 — KAPSAMA: her yarım saatte sahadaki kişi ihtiyacı karşılasın (yumuşak).
+
+        Her slot için: sahadaki + eksik ≥ ihtiyaç. "eksik" bir değişkendir; ihtiyaç
+        karşılanamazsa model onu büyütür ama her eksik kişi için ceza öder
+        (eksik_kisi_cezasi: gündüz 50.000, gece 3.000, gold gece başı 20.000).
+        Sahadaki kişi = o gün başlayan vardiyalar + önceki günden sarkan vardiyalar.
+        Aynı döngüde: RR fazlası cezası, denge (hedef K) ve alt kuyruk minimumu da kurulur.
+        """
+        kapsama, ihtiyac, gunler = self.kapsama, self.ihtiyac, self.gunler
+        kisi = self.kisi_degiskeni
+
+        # onceki_gun[gün] → haftadaki bir önceki gün (haftanın ilk gününün öncesi bu haftada değil → yok)
+        # disaridan_sarkan → haftanın ilk gününe bu haftanın dışından sarkan kişiler {slot: kişi}
+        self.onceki_gun = {gunler[sira]: gunler[sira - 1] for sira in range(1, len(gunler))}
+        self.disaridan_sarkan = {slot: int(kisi_sayisi or 0)
+                                 for slot, kisi_sayisi in (self.sarkan_ilk_gun or {}).items()}
+
+        self.kurulamayan_alt_kuyruk = []   # (gün, slot, en az kişi, şirket): alt kuyruk minimumu kurulamadı
+        self.eksik = {}                    # (gün, slot) → eksik kişi değişkeni
+        self.fazla = {}                    # (gün, slot) → ihtiyacın üstündeki fazla kişi değişkeni (rr_penalty açıksa)
+        self.tavan_asimi = {}              # saat tavanı aşımı: v3_12'de saat tavanı yok, hep boş (çıktı alanı korunuyor)
+
+        # Her gün ayrı kurulur (gün tipine göre cezalar değişebilir)
+        for gun in gunler:
+            gunun_ayarlari = self.gun_ayarlari[gun]
+            # RR fazlası cezası (rr_penalty): ihtiyacın üstündeki her kişiye küçük ceza
+            rr_ayari = gunun_ayarlari.get('rr_penalty', {}) or {}
+            rr_acik = rr_ayari.get('enabled', False)
+            normal_saat_cezasi = rr_ayari.get('penalty_per_person', 5.0)
+            yogun_saat_cezasi = rr_ayari.get('peak_penalty', normal_saat_cezasi)
+            yogun_saat_ayri = rr_ayari.get('peak_exempt', False)        # yoğun saatler ayrı fiyatlansın mı
+            yogun_saat_esigi = rr_ayari.get('peak_threshold', 0.70)     # günün en yüksek ihtiyacının %70'i ve üstü
+
+            # Yoğun saatler: ihtiyacı günün en yüksek ihtiyacının eşik oranını geçen slotlar
+            ihtiyacli_slotlar = [slot for slot in GUNUN_SLOTLARI if ihtiyac[gun].get(slot, 0) > 0]
+            en_yuksek_ihtiyac = max((ihtiyac[gun].get(slot, 0) for slot in ihtiyacli_slotlar), default=0)
+            if yogun_saat_ayri and en_yuksek_ihtiyac > 0:
+                yogun_slotlar = {slot for slot in ihtiyacli_slotlar
+                                 if ihtiyac[gun].get(slot, 0) >= en_yuksek_ihtiyac * yogun_saat_esigi}
+            else:
+                yogun_slotlar = set()
+
+            dun = self.onceki_gun.get(gun)             # haftadaki önceki gün (haftanın ilk günüyse None)
+            # Günün her yarım saati için kapsama, RR fazlası ve denge kurulur
+            for slot in GUNUN_SLOTLARI:
+                slot_ihtiyaci = ihtiyac[gun].get(slot, 0)
+                # Haftanın ilk günüyse bu haftanın dışından sarkan kişiler (sabit sayı)
+                disaridan = self.disaridan_sarkan.get(slot, 0) if dun is None else 0
+                # Bu slotta sahada olabilecek kişi değişkenleri:
+                #   bugün başlayıp bu slotu kapsayan vardiyalar + dün başlayıp bu slota sarkanlar
+                sahadaki_degiskenler = [kisi(vardiya, gun) for vardiya in kapsama
+                                        if slot in kapsama[vardiya]['slots']]
+                if dun is not None:
+                    sahadaki_degiskenler += [kisi(vardiya, dun) for vardiya in kapsama
+                                             if slot in kapsama[vardiya].get('slots_d1', [])]
+                # O gün olmayan vardiyalar 0 (sayı) olarak gelir; onlar atılır
+                sahadaki_degiskenler = [degisken for degisken in sahadaki_degiskenler
+                                        if not isinstance(degisken, int)]
+                # Ne vardiya ne sarkan ne ihtiyaç varsa bu slotta kurulacak bir şey yok
+                if not sahadaki_degiskenler and not disaridan and slot_ihtiyaci <= 0:
+                    continue
+                sahadaki = lpSum(sahadaki_degiskenler) + disaridan   # bu slotta sahadaki kişi (model ifadesi)
+
+                # Kapsama: sahadaki + eksik ≥ ihtiyaç; eksik cezalı
+                if slot_ihtiyaci > 0:
+                    eksik_kisi = LpVariable(f"sf_{gun}_{slot}", lowBound=0, cat='Continuous')
+                    self.eksik[(gun, slot)] = eksik_kisi
+                    self.problem += sahadaki + eksik_kisi >= slot_ihtiyaci
+                    self.maliyetler.append(eksik_kisi * eksik_kisi_cezasi(gunun_ayarlari, slot))
+
+                # RR fazlası: fazla ≥ sahadaki − ihtiyaç; fazla küçük cezalı (yoğun saatte ayrı fiyat)
+                if rr_acik and (slot_ihtiyaci > 0 or disaridan > 0):
+                    fazla_kisi = LpVariable(f"ex_{gun}_{slot}", lowBound=0, cat='Continuous')
+                    self.fazla[(gun, slot)] = fazla_kisi
+                    self.problem += fazla_kisi >= sahadaki - slot_ihtiyaci
+                    rr_cezasi = yogun_saat_cezasi if slot in yogun_slotlar else normal_saat_cezasi
+                    self.maliyetler.append(fazla_kisi * rr_cezasi)
+
+                # Denge: sahadaki kişinin hedef K'dan sapması kademeli cezalı
+                if self.denge_acik:
+                    # Hedef: Kap modunda Kap ihtiyacı, Erlang modunda Erlang × (1 + buffer);
+                    # gece her iki modda Kap; çağrısız gece slotunda taban kişi
+                    hedef = self.hedef_kisi(self.cagri[gun].get(slot, 0), slot_ihtiyaci, slot, gunun_ayarlari)
+                    if hedef:
+                        gece_mi = self.gece_baslangic <= slot < self.gece_bitis
+                        eksik_kademeleri, fazla_kademeleri = self.denge_cezasi_kur(
+                            f"{gun}_{slot}", sahadaki, hedef, gece_mi, gun, slot)
+                        self.denge_degiskenleri[(gun, slot)] = {'alt': eksik_kademeleri,
+                                                                'ust': fazla_kademeleri, 'K': hedef}
+
+            # ---- ALT KUYRUK MİNİMUMU: yalnız inhouse / yalnız outsource alt kuyrukları (kesin kural) ----
+            # Her slotta o şirket tipinin kişisi en az hesaplanan kadar olmalı. Önceki günden
+            # sarkanlar da sayılır. Haftanın ilk gününe dışarıdan sarkanların şirket bilgisi
+            # olmadığı için onlar sayılmaz. Kapsayan vardiya hiç yoksa kural kurulamaz,
+            # özette uyarı olarak basılır.
+            for en_az_tablosu, sirketin_vardiyalari in ((self.en_az_inhouse, self.inhouse_vardiyalar + self.pt_vardiyalar),
+                                                        (self.en_az_outsource, self.outsource_vardiyalar)):
+                outsource_mu = sirketin_vardiyalari is self.outsource_vardiyalar
+                # Devrik günde inhouse önceki aydan sabit → minimum dayatılamaz, yalnız raporlanır
+                if self.devrik_bilgisi and not outsource_mu and gun in self.devrik_bilgisi['gunler']:
+                    for slot, en_az in (en_az_tablosu.get(gun) or {}).items():
+                        if en_az and en_az > 0:
+                            self.kurulamayan_alt_kuyruk.append((gun, slot, en_az, 'inhouse (devrik)'))
+                    continue
+                # Her slot için: o şirket tipinden sahadaki ≥ en az kişi
+                for slot, en_az in (en_az_tablosu.get(gun) or {}).items():
+                    if not en_az or en_az <= 0:
+                        continue
+                    degiskenler = [kisi(vardiya, gun) for vardiya in sirketin_vardiyalari
+                                   if slot in kapsama[vardiya]['slots']]
+                    if dun is not None:
+                        degiskenler += [kisi(vardiya, dun) for vardiya in sirketin_vardiyalari
+                                        if slot in kapsama[vardiya].get('slots_d1', [])]
+                    degiskenler = [degisken for degisken in degiskenler if not isinstance(degisken, int)]
+                    if degiskenler:
+                        self.problem += lpSum(degiskenler) >= en_az
+                    else:
+                        # Bu slotu kapsayan o şirket tipinden vardiya yok → kural kurulamaz
+                        self.kurulamayan_alt_kuyruk.append(
+                            (gun, slot, en_az, 'outsource' if outsource_mu else 'inhouse'))
+
+    def kural_ertesi_gun(self):
+        """K1C — ERTESİ GÜNE BAKIŞ: haftanın son günü, haftanın dışındaki ertesi günün gecesini görsün.
+
+        Pazar akşamı başlayan vardiyalar Pazartesi gecesini kapatır, ama Pazartesi bir
+        sonraki haftada çözülüyor. Bu kural Pazar'ın planına Pazartesi gecesinin
+        ihtiyacını ekler.
+        kendi_gece_kisisi: Pazartesi'nin kendi gece vardiyasının zaten getireceği tahmini kişi =
+              Pazar vardiyalarının yetişemediği gece slotlarındaki (sarkanın bitişinden ilk
+              sabah vardiyasına kadar) en yüksek ihtiyaç. Pazar'dan yalnız bunun üstü istenir.
+              Not: gold'da 00:00 kuralı 1 kişi dediği hâlde bu 2 çıkabiliyor (bilinen açık konu).
+        """
+        kapsama, kisi, ertesi_gun = self.kapsama, self.kisi_degiskeni, self.ertesi_gun
+        self.ertesi_gun_ozeti = None                   # özette gösterilecek bilgiler
+        # Ertesi günün ihtiyacı verilmemişse (ayın son haftası değil / kapalı) kural yok
+        if not (ertesi_gun and ertesi_gun.get('erl')):
+            return
+        son_gun = self.gunler[-1]                      # haftanın son günü
+        ertesi_ihtiyac = ertesi_gun['erl']             # ertesi günün ihtiyacı {slot: kişi}
+        # Son günün vardiyalarının ertesi güne sarkabildiği slotlar
+        sarkan_slotlar = sorted({slot for vardiya in kapsama for slot in kapsama[vardiya].get('slots_d1', [])
+                                 if not isinstance(kisi(vardiya, son_gun), int)})
+        # Gece yarısını aşmayan ve 04:00'ten sonra başlayan ilk vardiyanın saati (sabahın başı)
+        sabah_baslangici = min((kapsama[vardiya]['start'] for vardiya in kapsama
+                                if not kapsama[vardiya].get('slots_d1') and kapsama[vardiya]['start'] >= '04:00'),
+                               default='07:00')
+        # Sarkanın yetişmediği gece slotlarının en yüksek ihtiyacı → ertesi günün kendi gece kişisi
+        kendi_gece_kisisi = max((ertesi_ihtiyac.get(slot, 0) for slot in GUNUN_SLOTLARI
+                                 if slot not in sarkan_slotlar and slot < sabah_baslangici), default=0)
+        ozet = self.ertesi_gun_ozeti = {'tarih': ertesi_gun['tarih'], 'baz': kendi_gece_kisisi,
+                                        'hedef': {}, 'karsilanamayan': {}, 'hedef_ustu': {}}
+        ertesi_gun_ayarlari = ayar(self.config, self.queue, ertesi_gun['tarih'])
+        # Ertesi güne sarkan her slot için
+        for slot in sarkan_slotlar:
+            # Bu slota son günden sarkan vardiyaların kişi değişkenleri
+            sarkanlar = [kisi(vardiya, son_gun) for vardiya in kapsama
+                         if slot in kapsama[vardiya].get('slots_d1', [])]
+            sarkanlar = [degisken for degisken in sarkanlar if not isinstance(degisken, int)]
+            if not sarkanlar:
+                continue
+            istenen = ertesi_ihtiyac.get(slot, 0) - kendi_gece_kisisi   # son günden istenen kişi
+            # Sarkanlar istenen kişiyi karşılasın; karşılanamayan cezalı
+            if istenen > 0:
+                karsilanamayan = LpVariable(f"eg_{slot}", lowBound=0, cat='Continuous')
+                self.problem += lpSum(sarkanlar) + karsilanamayan >= istenen
+                self.maliyetler.append(karsilanamayan * eksik_kisi_cezasi(ertesi_gun_ayarlari, slot))
+                ozet['hedef'][slot] = istenen
+                ozet['karsilanamayan'][slot] = karsilanamayan
+            # Denge gece fazlası: sarkan + kendi gece kişisi hedefi aşarsa gece_ust cezası
+            if self.denge_acik:
+                hedef = self.hedef_kisi((ertesi_gun.get('calls') or {}).get(slot, 0),
+                                        ertesi_ihtiyac.get(slot, 0), slot, ertesi_gun_ayarlari)
+                if hedef and self.denge.get('gece_ust') is not None:
+                    hedef_ustu = LpVariable(f"egkd_{slot}", lowBound=0, cat='Continuous')
+                    self.problem += hedef_ustu >= lpSum(sarkanlar) + kendi_gece_kisisi - hedef
+                    self.maliyetler.append(hedef_ustu * float(self.denge['gece_ust']))
+                    ozet['hedef_ustu'][slot] = hedef_ustu
+
+    def kural_gunluk_rr_dengesi(self):
+        """K1B — GÜNLÜK RR DENGESİ: eksik tek güne yığılmasın (genel 'rr_gun_dengesi').
+
+        Bir günün eksik oranı (Σ eksik ÷ Σ ihtiyaç) eşikleri (%1, %2) aştıkça, aşan her
+        eksik kişi-slot için EK ceza yazılır: o gün tipinin kapsama cezası × çarpan.
+        Böylece model eksiği günlere yayar.
+        Dikkat: gece eksikleri de gündüz cezasıyla sayılıyor (gece 00:00 kuralıyla çakışmıştı).
+        """
+        ayar_bolumu = self.ayarlar.get('rr_gun_dengesi', {}) or {}
+        if not ayar_bolumu.get('enabled', False):
+            return
+        esikler = list(ayar_bolumu.get('esikler', [0.01, 0.02]))     # eksik oranı eşikleri
+        carpanlar = list(ayar_bolumu.get('carpanlar', [1.0, 2.0]))   # eşik başına ceza çarpanı
+        for gun in self.gunler:
+            gunun_toplam_ihtiyaci = sum(kisi for kisi in self.ihtiyac[gun].values() if kisi > 0)   # kişi-slot
+            gunun_eksikleri = [degisken for (eksik_gunu, slot), degisken in self.eksik.items() if eksik_gunu == gun]
+            if gunun_toplam_ihtiyaci <= 0 or not gunun_eksikleri:
+                continue
+            gunduz_cezasi = (self.ayarlar['kapsama_hafta_ici'] if self.gunun_tipi[gun] == 'hafta_ici'
+                             else self.ayarlar['kapsama_hafta_sonu'])
+            # Her eşik için: eşiği aşan eksik ≥ toplam eksik − eşik × toplam ihtiyaç; aşan kısım cezalı
+            for kademe_no, (esik, carpan) in enumerate(zip(esikler, carpanlar)):
+                esigi_asan = LpVariable(f"rrg_{gun}_{kademe_no}", lowBound=0, cat='Continuous')
+                self.problem += esigi_asan >= lpSum(gunun_eksikleri) - esik * gunun_toplam_ihtiyaci
+                self.maliyetler.append(esigi_asan * (carpan * gunduz_cezasi))
+
+    def kural_en_az_kisi(self):
+        """K2 — VARDİYADA EN AZ KİŞİ (min_per_shift, kesin kural).
+
+        Bir vardiya açılırsa en az 'min_per_shift' kişi olmalı (gold/kitle hafta içi 13).
+        'min_per_shift_overrides' belirli başlangıç saatlerini muaf tutar (ör. '00:00': 0).
+        Açık/kapalı (acik) ile kişi (kisi_sayisi) bağlantısı:
+          kişi ≥ en az × açık          → açıksa en az kadar kişi
+          kişi ≤ büyük sayı × açık     → kapalıysa 0 kişi
+        """
+        kapsama, devrik = self.kapsama, self.devrik_bilgisi
+        pt_esigi = int((self.ayarlar.get('part_time', {}) or {}).get('min_per_shift', 0) or 0)   # PT'nin kendi eşiği
+        for gun in self.gunler:
+            gunun_ayarlari = self.gun_ayarlari[gun]
+            varsayilan_esik = gunun_ayarlari['min_per_shift']
+            saat_istisnalari = gunun_ayarlari.get('min_per_shift_overrides', {}) or {}   # {başlangıç: en az kişi}
+            for vardiya in kapsama:
+                # Bu vardiyanın eşiği: PT ise PT eşiği, değilse başlangıç saatinin istisnası ya da varsayılan
+                if vardiya in self.pt_vardiyalar:
+                    esik = pt_esigi
+                else:
+                    esik = saat_istisnalari.get(kapsama[vardiya]['start'], varsayilan_esik)
+                # Devralınan vardiya: önceki aydaki küçük takım olduğu gibi kalır
+                if devrik and gun in devrik['gunler'] and vardiya in devrik['hedef']:
+                    esik = 0
+                # Hafta içi inhouse tek değişken: kural yalnız haftanın ilk hafta içi gününde kurulur
+                if (vardiya in self.inhouse_vardiyalar and self.gunun_tipi[gun] == 'hafta_ici'
+                        and not self.inhouse_gunluk_mod):
+                    if gun != self.hafta_ici_gunleri[0] or vardiya not in self.kisi_hafta_ici:
+                        continue
+                    kisi_sayisi, acik = self.kisi_hafta_ici[vardiya], self.acik_hafta_ici[vardiya]
+                else:
+                    if (vardiya, gun) not in self.kisi_gun:
+                        continue                       # o gün açılamayan vardiya
+                    kisi_sayisi, acik = self.kisi_gun[(vardiya, gun)], self.acik_gun[(vardiya, gun)]
+                # Ortak sette vardiya açıksa haftanın her hafta içi gününde en az max(1, eşik) kişi
+                if self.ortak_acik_kapali_mi(vardiya, gun):
+                    self.problem += kisi_sayisi >= max(1, esik or 0) * acik
+                    self.problem += kisi_sayisi <= self.buyuk_sayi[gun] * acik
+                    continue
+                if esik and esik > 0:
+                    self.problem += kisi_sayisi >= esik * acik
+                    self.problem += kisi_sayisi <= self.buyuk_sayi[gun] * acik
+                else:
+                    # Eşik yok → yalnız üst sınır
+                    self.problem += kisi_sayisi <= self.buyuk_sayi[gun]
+
+    def kural_sabit_kisi(self):
+        """K2C — VARDİYA SABİT KİŞİ (kuyruğun gece.sabit_kisi'si, yumuşak).
+
+        Belirli bir saatte başlayan vardiyalarda her gün tam N kişi hedeflenir; N'den
+        sapan her kişi (eksik ya da fazla) için ceza. Bugün: gold 00:00 → 1 kişi.
+        Hafta içi inhouse 5 gün aynı değişken olduğu için ceza her gün ayrı sayılır.
+        Başlangıç '24:00' → '00:00' sayılır.
+        """
+        kapsama, kisi = self.kapsama, self.kisi_degiskeni
+        # Her başlangıç saati kuralı ({'00:00': {'kisi': 1, 'ceza': 200000}}) ve her gün için
+        for baslangic_saati, kural in self.sabit_kisi_kurali.items():
+            for gun in self.gunler:
+                # O saatte başlayan vardiyaların kişi değişkenleri
+                degiskenler = [kisi(vardiya, gun) for vardiya in kapsama
+                               if baslangic_saati_duzelt(kapsama[vardiya]['start']) == baslangic_saati]
+                degiskenler = [degisken for degisken in degiskenler if not isinstance(degisken, int)]
+                if not degiskenler:
+                    continue
+                saat_kodu = baslangic_saati.replace(':', '')
+                eksik = LpVariable(f"vske_{gun}_{saat_kodu}", lowBound=0, cat='Continuous')
+                fazla = LpVariable(f"vskf_{gun}_{saat_kodu}", lowBound=0, cat='Continuous')
+                # Toplam + eksik − fazla = hedef kişi; eksik ve fazla cezalı
+                self.problem += lpSum(degiskenler) + eksik - fazla == int(kural['kisi'])
+                self.maliyetler.append((eksik + fazla) * float(kural['ceza']))
+
+    def kural_vardiya_acma(self):
+        """K2B — VARDİYA AÇMA CEZASI (kuyruğun 'vardiya_acma' ayarı).
+
+        Açılan her vardiya-gün için sabit ceza. Amaç: model küçük ince ayarlar için
+        çok sayıda küçük vardiya açmasın.
+        Ayar: {'hafta_ici': {'inhouse'/'outsource'/'part_time': ceza}, 'hafta_sonu': {...}}
+        Hafta içi inhouse tek değişken 5 günü temsil ettiği için cezası gün sayısıyla çarpılır.
+        """
+        acma_cezasi = self.ayarlar.get('vardiya_acma') or {}
+        hafta_ici_cezalari = acma_cezasi.get('hafta_ici') or {}     # {şirket: ceza}
+        hafta_sonu_cezalari = acma_cezasi.get('hafta_sonu') or {}
+        self.acilan_vardiyalar = {}                    # (şirket, gün) → açık/kapalı değişkenleri (özet için)
+        # Hiç ceza yazılmamışsa kural yok
+        if not (any(hafta_ici_cezalari.values()) or any(hafta_sonu_cezalari.values())):
+            return
+
+        def sirket_tipi(vardiya):
+            """Vardiyanın şirket tipi: 'part_time' / 'inhouse' / 'outsource'"""
+            if vardiya in self.pt_vardiyalar:
+                return 'part_time'
+            return 'inhouse' if vardiya in self.inhouse_vardiyalar else 'outsource'
+
+        # Gün gün karar verilen her (vardiya, gün): ceza varsa açık değişkenine bağla ve cezalandır
+        for vardiya, gun in self.gunluk_karar_ciftleri:
+            cezalar = hafta_ici_cezalari if self.gunun_tipi[gun] == 'hafta_ici' else hafta_sonu_cezalari
+            ceza = float(cezalar.get(sirket_tipi(vardiya), 0) or 0)
+            if ceza <= 0 or (vardiya, gun) not in self.acik_gun:
+                continue
+            acik = self.acik_gun[(vardiya, gun)]
+            self.problem += self.kisi_gun[(vardiya, gun)] <= self.buyuk_sayi[gun] * acik   # kişi varsa açık sayılır
+            self.maliyetler.append(acik * ceza)
+            self.acilan_vardiyalar.setdefault((sirket_tipi(vardiya), gun), []).append(acik)
+        # Hafta içi inhouse tek değişken: ceza gün sayısıyla çarpılır
+        hafta_ici_inhouse_cezasi = float(hafta_ici_cezalari.get('inhouse', 0) or 0)
+        if hafta_ici_inhouse_cezasi > 0 and self.kisi_hafta_ici and self.hafta_ici_gunleri:
+            for vardiya in self.kisi_hafta_ici:
+                acik = self.acik_hafta_ici[vardiya]
+                self.problem += (self.kisi_hafta_ici[vardiya]
+                                 <= self.buyuk_sayi[self.hafta_ici_gunleri[0]] * acik)
+                self.maliyetler.append(acik * hafta_ici_inhouse_cezasi * len(self.hafta_ici_gunleri))
+                for gun in self.hafta_ici_gunleri:
+                    self.acilan_vardiyalar.setdefault(('inhouse', gun), []).append(acik)
+
+    def kural_kadro(self):
+        """K3 — INHOUSE KADRO (yalnız hafta içi, kesin kural).
+
+        Hafta içi bir günde çalışan inhouse toplamı kadroyu aşamaz (part-time sayılmaz).
+        Hafta sonunda kadro sınırı yok; orada kişi sayısını ihtiyaç ve maliyet belirler.
+        inhouse_tam_mip (denge 'mip_inhouse_tam' True ise; bugün kapalı): kadronun tamamı MIP'te
+          yerleştirilir ve dağıtıcı inhouse eklemez. Sabit modda 5 günün en küçük kadrosu kullanılır.
+        Kadro: kuyruğun 'kadro_inhouse' tablosu (tarih > hafta_N > default).
+        """
+        kadro_tablosu = self.ayarlar.get('kadro_inhouse', {})
+        self.inhouse_tam_mip = bool(self.denge_acik and self.denge.get('mip_inhouse_tam', False)
+                                    and self.hafta_ici_gunleri)
+        haftanin_en_kucuk_kadrosu = min((int(gunun_kadrosu(kadro_tablosu, gun) or 0)
+                                         for gun in self.hafta_ici_gunleri), default=0)
+        for gun in self.hafta_ici_gunleri:
+            kadro = gunun_kadrosu(kadro_tablosu, gun)
+            if not kadro or kadro <= 0:
+                continue                               # kadro yazılmamışsa sınır yok
+            inhouse_kisileri = [self.kisi_degiskeni(vardiya, gun) for vardiya in self.inhouse_vardiyalar]
+            inhouse_kisileri = [degisken for degisken in inhouse_kisileri if not isinstance(degisken, int)]
+            if not inhouse_kisileri:
+                continue
+            devrik_gunu = self.devrik and self.devrik_bilgisi and gun in self.devrik_bilgisi['gunler']
+            if self.inhouse_tam_mip and not devrik_gunu:
+                # Kadronun tamamı MIP'te (günlük modda o günün kadrosu, sabit modda haftanın en küçüğü)
+                self.problem += lpSum(inhouse_kisileri) == (kadro if self.inhouse_gunluk_mod
+                                                            else haftanin_en_kucuk_kadrosu)
+            elif self.inhouse_esitlik:
+                self.problem += lpSum(inhouse_kisileri) == kadro
+            else:
+                self.problem += lpSum(inhouse_kisileri) <= kadro   # notebook'un kullandığı: kadroyu aşma
+
+    def kural_devrik(self):
+        """K3D — DEVRİK HAFTA: inhouse önceki ayın son günü dağılımıyla (kesin kural).
+
+        Devrik günlerde inhouse toplamı = o günün kadrosu.
+          Kadro önceki aydaki toplamdan FAZLA ise: her devralınan vardiya en az önceki kadar
+            (fazlayı model yerleştirir); gece vardiyası (00:00-06:59 başlangıç) tam önceki kadar.
+          Kadro AZ ise: her devralınan vardiya en fazla önceki kadar (model en az zararlıdan düşer).
+          Önceki ayda olmayan inhouse vardiyalar bu günlerde 0.
+        """
+        devrik = self.devrik_bilgisi
+        if not devrik:
+            return
+        kadro_tablosu = self.ayarlar.get('kadro_inhouse', {})
+        devrik['baz'] = sum(devrik['hedef'].values())  # önceki aydaki toplam inhouse
+        devrik['kadro'] = {}
+        # Her devrik günün kadrosu (yazılmamışsa önceki aydaki toplam)
+        for gun in devrik['gunler']:
+            devrik['kadro'][gun] = int(gunun_kadrosu(kadro_tablosu, gun) or 0) or devrik['baz']
+        if not self.inhouse_gunluk_mod:
+            # Sabit modda hafta içi değişkenler bütün devrik günlerde aynı → tek kadro: en küçüğü
+            en_kucuk_kadro = min(devrik['kadro'].values())
+            devrik['kadro'] = {gun: en_kucuk_kadro for gun in devrik['gunler']}
+        kural_yazilanlar = set()                       # aynı değişkene iki kez kural yazmamak için (id ile)
+        for gun in devrik['gunler']:
+            gunun_kadrosu_ = devrik['kadro'][gun]
+            kadro_artti = gunun_kadrosu_ >= devrik['baz']          # kadro önceki aydan fazla mı
+            gunun_inhouse_kisileri = []
+            for vardiya in self.inhouse_vardiyalar:
+                kisi = self.kisi_degiskeni(vardiya, gun)
+                if isinstance(kisi, int):
+                    continue                           # o gün olmayan vardiya
+                gunun_inhouse_kisileri.append(kisi)
+                # Sabit modda aynı değişken 5 günde tekrar gelir; kural bir kez yazılır
+                if id(kisi) in kural_yazilanlar:
+                    continue
+                kural_yazilanlar.add(id(kisi))
+                onceki_kisi = devrik['hedef'].get(vardiya)         # önceki aydaki kişi (yoksa None)
+                gece_vardiyasi = int(str(self.kapsama[vardiya]['start'])[:2]) % 24 < 7   # 00:00-06:59 başlangıç
+                if onceki_kisi is None:
+                    self.problem += kisi == 0          # önceki ayda olmayan vardiya kapalı
+                elif kadro_artti and gece_vardiyasi:
+                    self.problem += kisi == onceki_kisi    # gece takımı aynen kalır
+                elif kadro_artti:
+                    self.problem += kisi >= onceki_kisi    # artış: en az önceki kadar
+                else:
+                    self.problem += kisi <= onceki_kisi    # azalış: en fazla önceki kadar
+            # Günün inhouse toplamı = o günün kadrosu
+            if gunun_inhouse_kisileri:
+                self.problem += lpSum(gunun_inhouse_kisileri) == gunun_kadrosu_
+
+    def kural_takim_kapasitesi(self):
+        """K3B — INHOUSE TAKIM KAPASİTESİ (yalnız inhouse_mod='gunluk'; bugün kullanılmıyor).
+
+        Günlük modda her inhouse vardiyanın haftalık en yüksek kişisi o vardiyanın
+        takımıdır; takımların toplamı kadroyu aşamaz (bir kişi hafta boyu tek vardiyada).
+        """
+        self.takim_kapasitesi = {}                     # vardiya → takım kapasitesi değişkeni
+        if not self.inhouse_gunluk_mod:
+            return
+        kadro_tablosu = self.ayarlar.get('kadro_inhouse', {})
+        hafta_ici_kadrolari = [int(gunun_kadrosu(kadro_tablosu, gun) or 0) for gun in self.hafta_ici_gunleri]
+        en_buyuk_kadro = max(hafta_ici_kadrolari) if hafta_ici_kadrolari else 0
+        for vardiya in self.inhouse_vardiyalar:
+            gunluk_kisiler = [self.kisi_gun[(vardiya, gun)] for gun in self.hafta_ici_gunleri
+                              if (vardiya, gun) in self.kisi_gun]
+            if not gunluk_kisiler:
+                continue
+            # Takım kapasitesi her günün kişisinden büyük ya da eşit
+            kapasite = LpVariable(f"cap_{vardiya}", lowBound=0, cat='Integer')
+            for gunluk_kisi in gunluk_kisiler:
+                self.problem += kapasite >= gunluk_kisi
+            self.takim_kapasitesi[vardiya] = kapasite
+        # Takımların toplamı kadroyu aşamaz
+        if self.takim_kapasitesi and en_buyuk_kadro > 0:
+            self.problem += lpSum(self.takim_kapasitesi.values()) <= en_buyuk_kadro
+
+    def kural_outsource(self):
+        """K4 — OUTSOURCE SINIRLARI (yalnız outsource'u olan kuyruk: kitle).
+
+        Firmaların verdiği kişi sayısından iki sınır (outsource_sinirlari; kuyruğun 'outsource' bölümü):
+          · günlük: bir günde en fazla 'kişi' outsource (kesin)
+          · haftalık: toplam kişi-gün = kişi × gün × 0,8 (hedef; sapma cezalı)
+        """
+        outsource, kisi_gun = self.outsource_vardiyalar, self.kisi_gun
+        self.outsource_butcesi = None                  # haftalık outsource kişi-gün bütçesi
+        self.butce_sapmasi = None                      # (altında kalma, üstüne çıkma, hedef)
+        self.outsource_gunluk_tavan, haftalik_kisi_gun = outsource_sinirlari(self.ayarlar, self.gunler)
+        # Outsource'u olmayan kuyrukta ya da sınır yazılmamışsa kural yok
+        if self.outsource_gunluk_tavan is None or not outsource:
+            return
+        self.outsource_butcesi = haftalik_kisi_gun
+        if self.outsource_butcesi is None:
+            return
+        butce = int(self.outsource_butcesi)
+        # ---- günlük kişi tavanı ----
+        for gun in self.gunler:
+            gunun_outsource_kisileri = [kisi_gun[(vardiya, gun)] for vardiya in outsource if (vardiya, gun) in kisi_gun]
+            if gunun_outsource_kisileri:
+                self.problem += lpSum(gunun_outsource_kisileri) <= self.outsource_gunluk_tavan
+        haftanin_outsource_kisileri = [kisi_gun[(vardiya, gun)] for gun in self.gunler for vardiya in outsource
+                                       if (vardiya, gun) in kisi_gun]
+
+        # ---- hafta içi günlere eşit pay (yalnız outsource_gunluk_esit True ise; bugün False) ----
+        # Her hafta içi gün en fazla (bütçe − hafta sonu outsource) ÷ hafta içi gün sayısı:
+        #     gün sayısı × günün outsource'u + hafta sonu toplamı ≤ bütçe
+        if ((self.ayarlar.get('surplus', {}) or {}).get('enabled', False)
+                and self.hafta_duzeni.get('outsource_gunluk_esit', True)
+                and self.hafta_ici_gunleri and haftanin_outsource_kisileri):
+            hafta_ici_gun_sayisi = len(self.hafta_ici_gunleri)
+            hafta_sonu_outsource = [kisi_gun[(vardiya, gun)] for gun in self.hafta_sonu_gunleri
+                                    for vardiya in outsource if (vardiya, gun) in kisi_gun]
+            for gun in self.hafta_ici_gunleri:
+                gunun_outsource_kisileri = [kisi_gun[(vardiya, gun)] for vardiya in outsource
+                                            if (vardiya, gun) in kisi_gun]
+                if gunun_outsource_kisileri:
+                    self.problem += (hafta_ici_gun_sayisi * lpSum(gunun_outsource_kisileri)
+                                     + lpSum(hafta_sonu_outsource) <= butce)
+
+        # outsource_gunluk_esit False (bugünkü ayar): bütçe haftalık KESİN üst sınır;
+        # model bütçeyi günlere ihtiyaca göre böler (Pazartesi daha çok alabilir)
+        if haftanin_outsource_kisileri and not self.hafta_duzeni.get('outsource_gunluk_esit', True):
+            self.problem += lpSum(haftanin_outsource_kisileri) <= butce
+        if haftanin_outsource_kisileri:
+            if (self.ayarlar.get('outsource') or {}).get('esitlik', True):
+                # Bütçe hedef: toplam + altında kalma − aşma = bütçe; ikisi de cezalı
+                altinda_kalma = LpVariable("ag_lo", lowBound=0, cat='Continuous')
+                asma = LpVariable("ag_hi", lowBound=0, cat='Continuous')
+                self.butce_sapmasi = (altinda_kalma, asma, butce)
+                self.problem += lpSum(haftanin_outsource_kisileri) + altinda_kalma - asma == butce
+                self.maliyetler.append((altinda_kalma + asma) * self.ayarlar['outsource']['adam_gun_sapma_cezasi'])
+            else:
+                self.problem += lpSum(haftanin_outsource_kisileri) <= butce
+
+    def kural_oran_bandi(self):
+        """K5 — OUTSOURCE ORAN BANDI (yalnız hafta sonu, yumuşak).
+
+        Hafta sonu outsource / (inhouse + PT + outsource) oranı [min, max] bandında
+        kalsın (kitle: %60-70). Banttan sapma çok yüksek cezalı (oran_sapma_cezasi).
+        Doğrusal biçim (I = inhouse + PT, O = outsource):
+          O / (I + O) ≥ min  ⟺  (1 − min)·O ≥ min·I        (altında kalma)
+          O / (I + O) ≤ max  ⟺  (1 − max)·O ≤ max·I        (üstüne çıkma)
+        """
+        kisi = self.kisi_degiskeni
+        self.oran_sapmasi = {}                         # gün → (altında kalma, üstüne çıkma)
+        oran_bandi = (self.ayarlar.get('outsource') or {}).get('oran_bandi')   # {'min', 'max'} ya da None
+        if not (oran_bandi and self.outsource_vardiyalar):
+            return
+        for gun in self.hafta_sonu_gunleri:
+            inhouse_kisileri = [kisi(vardiya, gun) for vardiya in (self.inhouse_vardiyalar + self.pt_vardiyalar)]
+            inhouse_kisileri = [degisken for degisken in inhouse_kisileri if not isinstance(degisken, int)]
+            outsource_kisileri = [kisi(vardiya, gun) for vardiya in self.outsource_vardiyalar]
+            outsource_kisileri = [degisken for degisken in outsource_kisileri if not isinstance(degisken, int)]
+            if not inhouse_kisileri or not outsource_kisileri:
+                continue
+            inhouse_toplami, outsource_toplami = lpSum(inhouse_kisileri), lpSum(outsource_kisileri)
+            altinda_kalma = LpVariable(f"or_lo_{gun}", lowBound=0, cat='Continuous')
+            ustune_cikma = LpVariable(f"or_hi_{gun}", lowBound=0, cat='Continuous')
+            self.oran_sapmasi[gun] = (altinda_kalma, ustune_cikma)
+            en_az_oran, en_cok_oran = oran_bandi['min'], oran_bandi['max']
+            self.problem += (1 - en_az_oran) * outsource_toplami + altinda_kalma >= en_az_oran * inhouse_toplami
+            self.problem += (1 - en_cok_oran) * outsource_toplami - ustune_cikma <= en_cok_oran * inhouse_toplami
+            self.maliyetler.append((altinda_kalma + ustune_cikma) * self.ayarlar['outsource']['oran_sapma_cezasi'])
+
+    def kural_part_time(self):
+        """K6 — PART-TIME.
+
+        P = PT kişi sayısı. Her PT haftada 5 gün çalışır, hafta sonu hepsi çalışır.
+          · bir günde en fazla P PT
+          · hafta sonu her gün tam P (hafta_sonu_tam True ise)
+          · haftalık toplam PT kişi-gün = 5 × P (kısmi haftada gün sayısıyla oranlanır); sapma cezalı
+        """
+        pt, kisi_gun, pt_kisi_sayisi = self.pt_vardiyalar, self.kisi_gun, self.pt_kisi_sayisi
+        self.pt_sapmasi = None                         # (altında kalma, aşma, hedef)
+        if not (pt and pt_kisi_sayisi > 0):
+            return
+        part_time = self.ayarlar['part_time']
+        # Günlük sınır: hafta sonu tam P, hafta içi en fazla P
+        for gun in self.gunler:
+            gunun_pt_kisileri = [kisi_gun[(vardiya, gun)] for vardiya in pt if (vardiya, gun) in kisi_gun]
+            if not gunun_pt_kisileri:
+                continue
+            if part_time.get('hafta_sonu_tam', True) and self.gunun_tipi[gun] != 'hafta_ici':
+                self.problem += lpSum(gunun_pt_kisileri) == pt_kisi_sayisi
+            else:
+                self.problem += lpSum(gunun_pt_kisileri) <= pt_kisi_sayisi
+        haftanin_pt_kisileri = [kisi_gun[(vardiya, gun)] for gun in self.gunler for vardiya in pt
+                                if (vardiya, gun) in kisi_gun]
+        if not haftanin_pt_kisileri:
+            return
+        # Haftalık hedef: (haftada kaç gün) × P × (haftadaki gün ÷ 7)
+        hedef = int(round(part_time.get('hafta_gun', 5) * pt_kisi_sayisi * len(self.gunler) / 7.0))
+        altinda_kalma = LpVariable("pt_lo", lowBound=0, cat='Continuous')
+        asma = LpVariable("pt_hi", lowBound=0, cat='Continuous')
+        self.pt_sapmasi = (altinda_kalma, asma, hedef)
+        self.problem += lpSum(haftanin_pt_kisileri) + altinda_kalma - asma == hedef
+        self.maliyetler.append((altinda_kalma + asma) * self.ayarlar['pt_hedef_sapma'])
+        # Haftalık üst sınır KESİN (2026-12-11): bir PT haftada 'hafta_gun' günden fazla çalışamaz.
+        # Hedefin altında kalmak yumuşak (yukarıdaki ceza), üstüne çıkmak yasak.
+        # Hafta yalnız hafta sonundan oluşuyorsa (ay Cmt/Pzr başlıyor) hafta sonu tam P zorunluluğu
+        # oranlanmış hedeften büyük olabilir → sınır ikisinin büyüğü (yoksa çözümsüz kalır).
+        hafta_sonu_zorunlu_pt = (pt_kisi_sayisi * sum(1 for gun in self.gunler
+                                                      if self.gunun_tipi[gun] != 'hafta_ici'
+                                                      and any((vardiya, gun) in kisi_gun for vardiya in pt))
+                                 if part_time.get('hafta_sonu_tam', True) else 0)
+        self.problem += lpSum(haftanin_pt_kisileri) <= max(hedef, hafta_sonu_zorunlu_pt)
+        # Kesin hedef (part_time.hedef_kesin, 2026-12-11): hedefin ALTI da yasak → her hafta tam hedef.
+        # Hafta içi tavanı yukarı yuvarlandığı için hedefe her zaman ulaşılabilir (çözümsüz kalmaz).
+        if part_time['hedef_kesin']:
+            self.problem += lpSum(haftanin_pt_kisileri) >= max(hedef, hafta_sonu_zorunlu_pt)
+
+        # ---- hafta içi günlere eşit pay (fazla dağıtımı açıkken) ----
+        # Her hafta içi gün en fazla YUKARI YUVARLA((hedef − hafta sonu PT) ÷ hafta içi gün) (+ tolerans).
+        # Olmasa haftalık hedef tek güne yığılabiliyordu (19, 19, 0, 19, 0 gibi).
+        # Yukarı yuvarlama (2026-12-11): aşağı yuvarlanınca hedefe hiç ulaşılamıyordu
+        # (yatırım P=1: 3 ÷ 5 = 0,6 → 0, hafta içi hiç PT yok). Kişi tam sayı olduğu için
+        # sağ tarafa (gün sayısı − 1) eklemek yukarı yuvarlamayla aynıdır:
+        #     gün sayısı × günün PT'si + hafta sonu toplamı ≤ hedef + gün sayısı × tolerans + (gün sayısı − 1)
+        dagitim_ayarlari = self.ayarlar.get('surplus', {}) or {}
+        if (dagitim_ayarlari.get('enabled', False) and dagitim_ayarlari.get('part_time_enabled', True)
+                and self.hafta_ici_gunleri):
+            hafta_ici_gun_sayisi = len(self.hafta_ici_gunleri)
+            tolerans = int(dagitim_ayarlari.get('pt_gun_tol', 0) or 0)     # gün başına (bugün 0)
+            hafta_sonu_pt = [kisi_gun[(vardiya, gun)] for gun in self.hafta_sonu_gunleri for vardiya in pt
+                             if (vardiya, gun) in kisi_gun]
+            for gun in self.hafta_ici_gunleri:
+                gunun_pt_kisileri = [kisi_gun[(vardiya, gun)] for vardiya in pt if (vardiya, gun) in kisi_gun]
+                if gunun_pt_kisileri:
+                    self.problem += (hafta_ici_gun_sayisi * lpSum(gunun_pt_kisileri) + lpSum(hafta_sonu_pt)
+                                     <= hedef + hafta_ici_gun_sayisi * tolerans + (hafta_ici_gun_sayisi - 1))
+
+    def kural_inhouse_outsource_dengesi(self):
+        """K7 — INHOUSE / OUTSOURCE DENGESİ (yalnız hafta içi; gün tipi bloğunda 'balance_penalty').
+
+        Bir saat penceresinde (ör. 07:00-08:59) başlayan inhouse ile outsource kişi
+        sayısı arasındaki farka ceza. Bugün yalnız kitle hafta içinde açık.
+        """
+        kapsama, kisi = self.kapsama, self.kisi_degiskeni
+        for gun in self.hafta_ici_gunleri:
+            ayar_bolumu = self.gun_ayarlari[gun].get('balance_penalty', {}) or {}
+            if not ayar_bolumu.get('enabled', False) or not self.outsource_vardiyalar:
+                continue
+            # Her pencere ({'name', 'start', 'end', 'penalty'}) için ayrı fark cezası
+            for pencere in ayar_bolumu.get('windows', []):
+                penceredeki_inhouse = [kisi(vardiya, gun) for vardiya in self.inhouse_vardiyalar
+                                       if pencere['start'] <= kapsama[vardiya]['start'] <= pencere['end']]
+                penceredeki_outsource = [kisi(vardiya, gun) for vardiya in self.outsource_vardiyalar
+                                         if pencere['start'] <= kapsama[vardiya]['start'] <= pencere['end']]
+                penceredeki_inhouse = [degisken for degisken in penceredeki_inhouse if not isinstance(degisken, int)]
+                penceredeki_outsource = [degisken for degisken in penceredeki_outsource
+                                         if not isinstance(degisken, int)]
+                if not penceredeki_inhouse or not penceredeki_outsource:
+                    continue
+                # inhouse − outsource = inhouse fazlası − outsource fazlası; ikisi de cezalı
+                inhouse_fazlasi = LpVariable(f"bp_{gun}_{pencere['name']}_p", lowBound=0, cat='Continuous')
+                outsource_fazlasi = LpVariable(f"bp_{gun}_{pencere['name']}_m", lowBound=0, cat='Continuous')
+                self.problem += (lpSum(penceredeki_inhouse) - lpSum(penceredeki_outsource)
+                                 == inhouse_fazlasi - outsource_fazlasi)
+                pencere_cezasi = pencere.get('penalty', ayar_bolumu.get('penalty_per_diff', 2.0))
+                self.maliyetler.append((inhouse_fazlasi + outsource_fazlasi) * pencere_cezasi)
+
+    def kural_yayma(self):
+        """K8 — YAYMA: kişiler tek vardiyaya yığılmasın (kuyruğun 'yayma' ayarı; kitle'de mod bloğunda).
+
+        Bir gruptaki (ör. hafta içi inhouse vardiyaları) en kalabalık vardiyanın kişi
+        sayısı "zarf"tır; zarfa küçük bir ceza yazılır. Zarfı küçültmek için model kişileri
+        vardiyalara yayar. Ceza kapsama ve tavan cezalarından küçük tutulur: yalnız
+        eşit maliyetli seçenekler arasında yaymayı seçtirir.
+        Gruplar (genel 'yayma_gruplari'; bugün yalnız 'inhouse'):
+          · hafta içi inhouse (5 gün tek değişken seti) · hafta sonu inhouse günlük · outsource günlük
+        Bugün yalnız kitle Kap modunda açık (500); Erlang modunda ve diğer kuyruklarda 0.
+        """
+        kisi_gun, kisi_hafta_ici = self.kisi_gun, self.kisi_hafta_ici
+        self.yayma_cezasi = float(self.ayarlar.get('yayma', 0.0) or 0.0)
+        self.yayma_zarflari = {}                       # grup adı → zarf değişkeni (özet için)
+        gruplar_acik = set(self.ayarlar.get('yayma_gruplari', ('inhouse', 'outsource', 'pt')))
+        if self.yayma_cezasi <= 0:
+            return
+        # (grup adı, o gruptaki vardiya kişi değişkenleri) listesi
+        gruplar = []
+        if 'inhouse' in gruplar_acik and self.hafta_ici_gunleri and kisi_hafta_ici:
+            gruplar.append(('inhouse_hafta_ici',
+                            [kisi_hafta_ici[vardiya] for vardiya in self.inhouse_vardiyalar if vardiya in kisi_hafta_ici]))
+        for gun in self.gunler:
+            if 'inhouse' in gruplar_acik and (self.gunun_tipi[gun] != 'hafta_ici' or self.inhouse_gunluk_mod):
+                gruplar.append((f'inhouse_{gun}',
+                                [kisi_gun[(vardiya, gun)] for vardiya in self.inhouse_vardiyalar
+                                 if (vardiya, gun) in kisi_gun]))
+            if 'outsource' in gruplar_acik:
+                gruplar.append((f'outsource_{gun}',
+                                [kisi_gun[(vardiya, gun)] for vardiya in self.outsource_vardiyalar
+                                 if (vardiya, gun) in kisi_gun]))
+        # Her grup için: her vardiya ≤ zarf; zarf cezalı (tek vardiyalı grup atlanır)
+        for grup_adi, degiskenler in gruplar:
+            if len(degiskenler) < 2:
+                continue
+            zarf = LpVariable(f"z_{grup_adi}", lowBound=0, cat='Continuous')
+            for degisken in degiskenler:
+                self.problem += degisken <= zarf
+            self.yayma_zarflari[grup_adi] = zarf
+            self.maliyetler.append(zarf * self.yayma_cezasi)
+
+        # ---- GÜN TOPLAMI: outsource ve PT hafta içi günlere düzgün dağılsın ----
+        # Yukarıdaki zarf gün İÇİNDEKİ yayılmayı sağlar ama günler ARASI dağılıma
+        # bakmaz. Burada her hafta içi günün toplamı da bir zarfın altında tutulur.
+        # (Hafta içi inhouse 5 gün zaten aynı olduğu için burada yok.)
+        if len(self.hafta_ici_gunleri) <= 1:
+            return
+        for grup_adi, vardiyalar, grup_turu in (('gun_outsource', self.outsource_vardiyalar, 'outsource'),
+                                                ('gun_pt', self.pt_vardiyalar, 'pt')):
+            if not vardiyalar or grup_turu not in gruplar_acik:
+                continue
+            gunluk_toplamlar = []                      # her hafta içi günün toplamı
+            for gun in self.hafta_ici_gunleri:
+                gunun_kisileri = [kisi_gun[(vardiya, gun)] for vardiya in vardiyalar if (vardiya, gun) in kisi_gun]
+                if gunun_kisileri:
+                    gunluk_toplamlar.append(lpSum(gunun_kisileri))
+            if len(gunluk_toplamlar) < 2:
+                continue
+            zarf = LpVariable(f"zg_{grup_adi}", lowBound=0, cat='Continuous')
+            for gunluk_toplam in gunluk_toplamlar:
+                self.problem += gunluk_toplam <= zarf
+            self.yayma_zarflari[grup_adi] = zarf
+            self.maliyetler.append(zarf * self.yayma_cezasi)
+
+    # =====================================================================
+    # ÇÖZ
+    # =====================================================================
+    def coz(self):
+        """Modeli çözer. Çözüm kabul edilirse True; edilmezse False ve self.hata_ozeti dolar."""
+        queue, gunler, ayarlar = self.queue, self.gunler, self.ayarlar
+        self.problem += lpSum(self.maliyetler)         # amaç: bütün maliyet ve cezaların toplamını en küçük yap
+        cozucu_ayarlari = {'msg': ayarlar.get('msg', 0)}          # msg 0 → çözücü ekrana yazmasın
+        if ayarlar.get('time_limit'):
+            cozucu_ayarlari['timeLimit'] = ayarlar['time_limit']  # en fazla bu kadar saniye
+        # gapRel: kabul edilen optimallik payı (0.001 = %0,1). Çözücü en iyi çözüme bu
+        # kadar yaklaşınca durur. Kuyruk ezer: küçük kuyruklarda (gold, kurumsal, yatırım)
+        # sıkı tutulur, çünkü yayma gibi küçük cezalar geniş payın içinde kayboluyordu.
+        optimallik_payi = ayarlar.get('gap_rel')
+        if optimallik_payi:
+            cozucu_ayarlari['gapRel'] = optimallik_payi
+        baslangic_ani = time.time()
+        self.problem.solve(PULP_CBC_CMD(**cozucu_ayarlari))
+        self.sure = sure = round(time.time() - baslangic_ani, 1)   # saniye
+        self.durum = durum = LpStatus[self.problem.status]          # 'Optimal', 'Infeasible' …
+
+        # Çözüm kabul edilir mi? sol_status 1 = en iyi çözüm, 2 = süre dolduğunda bulunmuş
+        # geçerli çözüm. Diğer durumlar (çözümsüz, çözülemedi) reddedilir; çözücü çözümsüz
+        # modelde de değişkenlere değer bırakabildiği için bu kontrol şart.
+        self.sol_status = cozum_turu = getattr(self.problem, 'sol_status', None)
+        kabul = (durum == 'Optimal') or (cozum_turu in (1, 2))
+        if self.verbose or durum != 'Optimal':
+            # En iyi çözüm kanıtlandıysa bilgi; süre sınırına takıldıysa ya da çözüm yoksa uyarı
+            log.log(logging.INFO if durum == 'Optimal' else logging.WARNING,
+                    f"  [haftayi_coz] {queue} {gunler[0]}→{gunler[-1]} · {len(gunler)} gün "
+                    f"· {len(self.kisi_gun) + len(self.kisi_hafta_ici)} tamsayı · durum={durum} · {sure} sn"
+                    + ('' if durum == 'Optimal' else
+                       ('  ⚠ optimallik kanıtlanmadı, çözüm kabul edildi' if kabul
+                        else '  ✗ çözüm yok')))
+        if not kabul:
+            log.error(f"  ✗✗ [haftayi_coz] {queue} {gunler[0]}→{gunler[-1]}: ÇÖZÜM YOK "
+                      f"(durum={durum}, sol_status={cozum_turu}) — bu hafta plan YAZILMADI. "
+                      f"Kesin kurallar çakışıyor olabilir: alt kuyruk minimumu (K1), en az kişi (K2), "
+                      f"inhouse kadro (K3), devrik hafta (K3D), takım kapasitesi (K3B), outsource tavanı (K4).")
+            self.hata_ozeti = {'durum': durum, 'sure': sure, 'sol_status': cozum_turu,
+                               'kuyruk': queue, 'tarih_aralik': (gunler[0], gunler[-1])}
+            return False
+        return True
+
+    # =====================================================================
+    # SONUÇ TOPLA: çözümden gün gün plan
+    # =====================================================================
+    @staticmethod
+    def cozum_degeri(degisken):
+        """Model değişkeninin çözümdeki değeri, tam sayıya yuvarlanmış (sayı verilirse 0)"""
+        return 0 if isinstance(degisken, int) else int(round(value(degisken) or 0))
+
+    def slot_dokumu(self, gunun_atamasi, onceki_gunun_atamasi):
+        """Bir günün atamalarından slot bazında kişi sayıları.
+
+        gunun_atamasi        : o günün atamaları {vardiya: kişi}
+        onceki_gunun_atamasi : önceki günün atamaları (sarkanlar için); haftanın ilk günüyse None
+        Dönüş: (baslayan, baslayan_inhouse, baslayan_outsource, baslayan_pt, sarkan, sahadaki)
+          baslayan → o gün başlayanların her slottaki toplamı; diğer üçü şirket kırılımı
+          sarkan   → önceki günden bu güne sarkan kişiler {slot: kişi}
+                     (hafta içindeyse önceki günün planından, haftanın ilk günüyse dışarıdan gelen)
+          sahadaki → sahadaki gerçek kişi = bugün başlayan + dünden sarkan
+        """
+        kapsama = self.kapsama
+        baslayan, baslayan_inhouse, baslayan_outsource, baslayan_pt = {}, {}, {}, {}
+        # Her slot için o slotu kapsayan vardiyaların kişileri toplanır (şirket tipine göre ayrıca)
+        for slot in GUNUN_SLOTLARI:
+            toplam = inhouse = outsource = part_time = 0
+            for vardiya, kisi in gunun_atamasi.items():
+                if slot not in kapsama[vardiya]['slots']:
+                    continue                           # vardiya bu slotu kapsamıyor
+                toplam += kisi
+                if vardiya in self.pt_vardiyalar:
+                    part_time += kisi
+                elif vardiya in self.inhouse_vardiyalar:
+                    inhouse += kisi
+                else:
+                    outsource += kisi
+            baslayan[slot], baslayan_inhouse[slot] = toplam, inhouse
+            baslayan_outsource[slot], baslayan_pt[slot] = outsource, part_time
+        # Dünden sarkanlar: haftanın ilk günüyse dışarıdan gelen, değilse önceki günün gece vardiyaları
+        sarkan = {}
+        if onceki_gunun_atamasi is None:
+            sarkan = dict(self.disaridan_sarkan)
+        else:
+            for vardiya, kisi in onceki_gunun_atamasi.items():
+                for slot in kapsama[vardiya].get('slots_d1', []):
+                    sarkan[slot] = sarkan.get(slot, 0) + kisi
+        sahadaki = {slot: baslayan.get(slot, 0) + sarkan.get(slot, 0) for slot in GUNUN_SLOTLARI}
+        return baslayan, baslayan_inhouse, baslayan_outsource, baslayan_pt, sarkan, sahadaki
+
+    def sonuclari_topla(self):
+        """Çözümden gün gün planı (self.info_per_day) kurar."""
+        gunler, kapsama = self.gunler, self.kapsama
+        # atama[gün] → {vardiya: kişi}, yalnız kişisi olan vardiyalar
+        self.atama = {gun: {} for gun in gunler}
+        for gun in gunler:
+            for vardiya in kapsama:
+                kisi = self.cozum_degeri(self.kisi_degiskeni(vardiya, gun))
+                if kisi > 0:
+                    self.atama[gun][vardiya] = kisi
+
+        self.info_per_day = {}
+        for gun in gunler:
+            gunun_atamasi = self.atama[gun]
+            dun = self.onceki_gun.get(gun)
+            (baslayan, baslayan_inhouse, baslayan_outsource, baslayan_pt, sarkan,
+             sahadaki) = self.slot_dokumu(gunun_atamasi, self.atama[dun] if dun else None)
+
+            # Çözümdeki eksik / fazla (yalnız sıfırdan büyük olanlar, tam sayıya yuvarlanmış)
+            eksik_slot = {slot: int(round(value(degisken) or 0))
+                          for (eksik_gunu, slot), degisken in self.eksik.items()
+                          if eksik_gunu == gun and int(round(value(degisken) or 0)) > 0}
+            fazla_slot = {slot: int(round(value(degisken) or 0))
+                          for (fazla_gunu, slot), degisken in self.fazla.items()
+                          if fazla_gunu == gun and int(round(value(degisken) or 0)) > 0}
+            tavan_asimi_slot = {slot: (int(round(value(degisken) or 0)), ceza)
+                                for (asim_gunu, slot), (degisken, ceza) in self.tavan_asimi.items()
+                                if asim_gunu == gun and int(round(value(degisken) or 0)) > 0}
+
+            # Günün toplam kişisi (vardiya başlangıcına göre; dünden sarkanlar sayılmaz)
+            inhouse_kisi = sum(kisi for vardiya, kisi in gunun_atamasi.items() if vardiya in self.inhouse_vardiyalar)
+            outsource_kisi = sum(kisi for vardiya, kisi in gunun_atamasi.items()
+                                 if vardiya in self.outsource_vardiyalar)
+            pt_kisi = sum(kisi for vardiya, kisi in gunun_atamasi.items() if vardiya in self.pt_vardiyalar)
+            toplam_kisi = inhouse_kisi + outsource_kisi + pt_kisi
+
+            # Bu alan adları Excel ve Model-2 tarafından okunur; değiştirmeyin.
+            self.info_per_day[gun] = {
+                'assignments': gunun_atamasi,                       # {vardiya: kişi}
+                'shift_coverage': kapsama,                          # vardiyaların kapsadığı slotlar
+                'erlang_by_slot': dict(self.ihtiyac[gun]),          # {slot: ihtiyaç}
+                'erlang_by_slot_ham': dict(self.ihtiyac[gun]),      # aynı değer (eski okuyucular bu adı kullanıyor)
+                'mip_by_slot': baslayan,                            # o gün başlayanlar, slot bazında
+                'mip_in_by_slot': baslayan_inhouse,
+                'mip_out_by_slot': baslayan_outsource,
+                'mip_pt_by_slot': baslayan_pt,
+                'sarkan_gelen_by_slot': sarkan,                     # dünden sarkanlar
+                'fiili_by_slot': sahadaki,                          # sahadaki gerçek kişi
+                'total_kisi': toplam_kisi,
+                'total_inhouse_kisi': inhouse_kisi,
+                'total_outsource_kisi': outsource_kisi,
+                'total_part_time_kisi': pt_kisi,
+                'outsource_ratio': (outsource_kisi / toplam_kisi) if toplam_kisi > 0 else 0,
+                'target_date': gun,
+                'gun_tipi': self.gunun_tipi[gun],
+                'total_shortfall': int(sum(eksik_slot.values())),  # günün toplam eksiği (kişi-slot)
+                'shortfall_by_slot': eksik_slot,
+                'rr_excess_by_slot': fazla_slot,
+                'rr_total_excess': int(sum(fazla_slot.values())),
+                'sc_excess_by_slot': tavan_asimi_slot,
+                'solution_stage': ('TAVAN+DAĞITIM' if not eksik_slot
+                                   else f"TAVAN+DAĞITIM + eksik {sum(eksik_slot.values())} kişi-slot"),
+            }
+
+    def slot_alanlarini_yeniden_kur(self, gun, onceki_gunun_atamasi):
+        """Ekleme sonrası bir günün slot bazlı alanlarını (sahadaki kişi, eksik, fazla …)
+        güncel atamalardan yeniden hesaplar.
+
+        onceki_gunun_atamasi: önceki günün atamaları (sarkanlar için); haftanın ilk günüyse None.
+        Eklemeler sarkanları da değiştirdiği için günler sırayla çağrılır.
+        Eksik ve fazla MIP değişkenlerinden değil, son plandan yeniden hesaplanır.
+        """
+        gunun_atamasi = self.atama[gun]
+        (baslayan, baslayan_inhouse, baslayan_outsource, baslayan_pt, sarkan,
+         sahadaki) = self.slot_dokumu(gunun_atamasi, onceki_gunun_atamasi)
+
+        gunun_ihtiyaci = self.ihtiyac[gun]
+        # Eksik: ihtiyacı olan slotta ihtiyaç − sahadaki (pozitifse)
+        eksik_slot = {slot: int(gunun_ihtiyaci[slot] - sahadaki.get(slot, 0)) for slot in gunun_ihtiyaci
+                      if gunun_ihtiyaci[slot] > 0 and gunun_ihtiyaci[slot] - sahadaki.get(slot, 0) > 0}
+        # Fazla: ihtiyacı olan slotta sahadaki − ihtiyaç (pozitifse)
+        fazla_slot = {slot: int(sahadaki.get(slot, 0) - gunun_ihtiyaci[slot]) for slot in gunun_ihtiyaci
+                      if gunun_ihtiyaci[slot] > 0 and sahadaki.get(slot, 0) - gunun_ihtiyaci[slot] > 0}
+        tavan_asimi_slot = {}                          # v3_12'de saat tavanı yok (alan korunuyor)
+
+        inhouse_kisi = sum(kisi for vardiya, kisi in gunun_atamasi.items() if vardiya in self.inhouse_vardiyalar)
+        outsource_kisi = sum(kisi for vardiya, kisi in gunun_atamasi.items() if vardiya in self.outsource_vardiyalar)
+        pt_kisi = sum(kisi for vardiya, kisi in gunun_atamasi.items() if vardiya in self.pt_vardiyalar)
+        toplam_kisi = inhouse_kisi + outsource_kisi + pt_kisi
+        self.info_per_day[gun].update({
+            'assignments': gunun_atamasi,
+            'mip_by_slot': baslayan, 'mip_in_by_slot': baslayan_inhouse,
+            'mip_out_by_slot': baslayan_outsource, 'mip_pt_by_slot': baslayan_pt,
+            'sarkan_gelen_by_slot': sarkan, 'fiili_by_slot': sahadaki,
+            'total_kisi': toplam_kisi, 'total_inhouse_kisi': inhouse_kisi,
+            'total_outsource_kisi': outsource_kisi, 'total_part_time_kisi': pt_kisi,
+            'outsource_ratio': (outsource_kisi / toplam_kisi) if toplam_kisi > 0 else 0,
+            'total_shortfall': int(sum(eksik_slot.values())),
+            'shortfall_by_slot': eksik_slot,
+            'rr_excess_by_slot': fazla_slot,
+            'rr_total_excess': int(sum(fazla_slot.values())),
+            'sc_excess_by_slot': tavan_asimi_slot,
+            'solution_stage': ('TAVAN+DAĞITIM' if not eksik_slot
+                               else f"TAVAN+DAĞITIM + eksik {sum(eksik_slot.values())} kişi-slot"),
+        })
+
+    # =====================================================================
+    # FAZLA KADRO DAĞITIMI (yalnız hafta içi) — MIP'ten sonra, basit aritmetik
+    # =====================================================================
+    def fazla_kadroyu_dagit(self):
+        """MIP "en az kaç kişi yeter" planını buldu. Şimdi hafta içi kullanılmayan
+        inhouse kadrosu ve part-time hedefi vardiyalara eklenir (genel 'surplus' +
+        kuyruğun surplus_yontem / surplus_windows / surplus_only_assigned). Hafta sonuna dokunulmaz.
+
+        Adımlar:
+          1) Günlük outsource ve PT kadrosu hesaplanır (gün başına kaç kişi olmalı)
+          2) INHOUSE: kalan kadro haftada bir kez dağıtılır, 5 hafta içi güne aynı eklenir
+          3) GÜN GÜN: her hafta içi gün outsource ve PT eksikleri eklenir
+          4) Eklemeler sarkanları değiştirdiği için slot alanları günler sırasıyla yeniden kurulur
+        """
+        gunler, verbose = self.gunler, self.verbose
+        atama, info_per_day, kapsama = self.atama, self.info_per_day, self.kapsama
+        inhouse, outsource, pt = self.inhouse_vardiyalar, self.outsource_vardiyalar, self.pt_vardiyalar
+        hafta_ici_gunleri, hafta_sonu_gunleri = self.hafta_ici_gunleri, self.hafta_sonu_gunleri
+        butce = self.outsource_butcesi
+
+        self.dagitim_ayarlari = dagitim = (self.ayarlar.get('surplus') or {})
+        self.dagitilan_kisi = {gun: 0 for gun in gunler}   # gün → eklenen kişi
+        self.outsource_gunluk_kadro = None             # özette gösterilir (dağıtım kapalıysa None)
+        self.pt_gunluk_kadro = None
+
+        # Dağıtım kapalıysa ya da hafta içi gün yoksa yalnız 'eklenen 0' yazılır
+        if dagitim.get('enabled', False) and hafta_ici_gunleri:
+            yontem = dagitim.get('method', 'rr_first')     # outsource / PT eklemesinde kullanılan yöntem
+            # Inhouse dağıtım yöntemi (kuyruğun surplus_yontem'i): 'kap_dengeli' → denge hedefine
+            # göre (inhouse_hedefe_gore_dagit); verilmemişse 'method' (rr_first)
+            inhouse_yontemi = self.ayarlar.get('surplus_yontem') or yontem
+            pencereler = self.ayarlar.get('surplus_windows') or []   # saat pencereleri (kuyruk ya da genel)
+            sadece_acik_vardiyalara = bool(self.ayarlar.get('surplus_only_assigned', True))
+            # Outsource dağıtımı yalnız outsource_gunluk_esit True ise (bugün False → outsource eklenmez;
+            # bütçeyi MIP zaten günlere ihtiyaca göre dağıttı)
+            outsource_dagitilsin = (dagitim.get('outsource_enabled', True)
+                                    and self.hafta_duzeni.get('outsource_gunluk_esit', True))
+
+            # ---- 1a) günlük outsource kadrosu (yalnız outsource dağıtılacaksa) ----
+            #   gün başına = (haftalık kişi-gün − hafta sonu outsource) ÷ hafta içi gün, günlük tavanı aşmaz
+            outsource_gunluk_kadro = 0
+            if butce is not None and outsource_dagitilsin:
+                hafta_sonu_outsource = sum(info_per_day[gun]['total_outsource_kisi'] for gun in hafta_sonu_gunleri)
+                hafta_icine_kalan = int(butce) - hafta_sonu_outsource
+                if hafta_icine_kalan < 0 and verbose:
+                    log.warning(f"  ⚠ hafta sonu outsource ({hafta_sonu_outsource}) adam-günü "
+                                f"({butce}) AŞIYOR → hafta içi kadro 0")
+                outsource_gunluk_kadro = max(0, int(round(hafta_icine_kalan / len(hafta_ici_gunleri))))
+                if self.outsource_gunluk_tavan is not None:
+                    outsource_gunluk_kadro = min(outsource_gunluk_kadro, self.outsource_gunluk_tavan)
+            self.outsource_gunluk_kadro = outsource_gunluk_kadro
+
+            # ---- 1b) günlük PT kadrosu ----
+            #   gün başına = YUKARI YUVARLA((haftalık PT hedefi − hafta sonu PT) ÷ hafta içi gün)
+            #   (MIP'teki eşit pay tavanıyla aynı; eklenen toplam yine haftalık hedefi aşamaz)
+            pt_dagitilsin = dagitim.get('part_time_enabled', True)
+            pt_gunluk_kadro = 0
+            if pt and self.pt_kisi_sayisi > 0 and pt_dagitilsin:
+                part_time = self.ayarlar['part_time']
+                haftalik_pt_hedefi = int(round(part_time.get('hafta_gun', 5) * self.pt_kisi_sayisi
+                                               * len(gunler) / 7.0))
+                hafta_sonu_pt = sum(info_per_day[gun]['total_part_time_kisi'] for gun in hafta_sonu_gunleri)
+                pt_gunluk_kadro = max(0, math.ceil((haftalik_pt_hedefi - hafta_sonu_pt) / len(hafta_ici_gunleri)))
+            self.pt_gunluk_kadro = pt_gunluk_kadro
+
+            # ---- 2) INHOUSE: haftada BİR KEZ dağıtılır, 5 hafta içi güne AYNI eklenir ----
+            # Bir kişi hafta boyu aynı vardiyada kalsın (Model-2 takım kuralı). Dağıtım
+            # haftanın ortalama ihtiyacı ve ortalama sahadaki kişisi üzerinden yapılır.
+            #   sabit modda MIP Pzt-Cum aynı → kalan kadro her gün aynı → tek dağıtım
+            #   günlük modda (bugün kullanılmıyor) önce her vardiya her gün haftalık en yüksek
+            #   kişisine kadar doldurulur, sonra kalan aynı tek dağıtımla eklenir
+            inhouse_dagitilsin = (not self.inhouse_gunluk_mod) or bool(self.hafta_duzeni.get('inhouse_surplus', True))
+            if self.inhouse_tam_mip:
+                inhouse_dagitilsin = False             # kadroyu MIP yerleştirdi → dağıtıcı inhouse'a eklemez
+            # Dağıtım öncesi görüntü (Excel'deki "MIP1" kolonları bunu gösterir)
+            for gun in hafta_ici_gunleri:
+                info_per_day[gun]['mip_info_stage1'] = {
+                    alan: copy.deepcopy(deger) for alan, deger in info_per_day[gun].items()
+                    if alan != 'shift_coverage'}
+            # Günlük modda: her vardiyanın MIP'teki haftalık en yüksek kişisi (takım kapasitesi)
+            haftalik_zirve = {vardiya: max((atama[gun].get(vardiya, 0) for gun in hafta_ici_gunleri), default=0)
+                              for vardiya in self.takim_kapasitesi}
+            if self.inhouse_gunluk_mod and inhouse_dagitilsin and self.takim_kapasitesi:
+                # Her gün her vardiyayı haftalık zirvesine kadar doldur (günün kadrosunu aşmadan)
+                for gun in hafta_ici_gunleri:
+                    gunun_kadrosu_ = int(gunun_kadrosu(self.ayarlar.get('kadro_inhouse', {}), gun) or 0)
+                    gunun_inhouse_kisisi = sum(kisi for vardiya, kisi in atama[gun].items() if vardiya in inhouse)
+                    for vardiya in self.takim_kapasitesi:
+                        if (vardiya, gun) not in self.kisi_gun:
+                            continue
+                        eklenecek = haftalik_zirve[vardiya] - atama[gun].get(vardiya, 0)
+                        if gunun_kadrosu_ > 0:
+                            eklenecek = min(eklenecek, gunun_kadrosu_ - gunun_inhouse_kisisi)
+                        if eklenecek > 0:
+                            gunun_inhouse_kisisi += eklenecek
+                            atama[gun][vardiya] = atama[gun].get(vardiya, 0) + eklenecek
+                            self.dagitilan_kisi[gun] += eklenecek
+            haftalik_inhouse_eki = {}                  # vardiya → her hafta içi güne eklenecek kişi
+            if inhouse_dagitilsin:
+                haftanin_en_kucuk_kadrosu = min(int(gunun_kadrosu(self.ayarlar.get('kadro_inhouse', {}), gun) or 0)
+                                                for gun in hafta_ici_gunleri)
+                # En az inhouse olan hafta içi gününün inhouse kişisi
+                en_az_inhouse = min(sum(kisi for vardiya, kisi in atama[gun].items() if vardiya in inhouse)
+                                    for gun in hafta_ici_gunleri)
+                dagitilacak_inhouse = max(0, haftanin_en_kucuk_kadrosu - en_az_inhouse)
+                if dagitilacak_inhouse > 0:
+                    # Haftanın ortalama ihtiyacı ve ortalama sahadaki kişisi (slot bazında)
+                    ihtiyac_toplami, sahadaki_toplami = {}, {}
+                    for gun in hafta_ici_gunleri:
+                        for slot, kisi in self.ihtiyac[gun].items():
+                            ihtiyac_toplami[slot] = ihtiyac_toplami.get(slot, 0) + kisi
+                        gunun_sahadakisi = info_per_day[gun]['fiili_by_slot']
+                        for slot in GUNUN_SLOTLARI:
+                            sahadaki_toplami[slot] = sahadaki_toplami.get(slot, 0) + gunun_sahadakisi.get(slot, 0)
+                    hafta_ici_gun_sayisi = len(hafta_ici_gunleri)
+                    ortalama_ihtiyac = {slot: toplam / hafta_ici_gun_sayisi for slot, toplam in ihtiyac_toplami.items()}
+                    ortalama_sahadaki = {slot: toplam / hafta_ici_gun_sayisi for slot, toplam in sahadaki_toplami.items()}
+                    mip_inhouse_plani = {vardiya: kisi for vardiya, kisi in atama[hafta_ici_gunleri[0]].items()
+                                         if vardiya in inhouse}
+                    # Aday vardiyalar: bütün hafta içi günlerde açılabilen inhouse vardiyaları
+                    adaylar = [vardiya for vardiya in inhouse
+                               if all(self.gunun_kodu[gun] in kapsama[vardiya]['available_days']
+                                      for gun in hafta_ici_gunleri)]
+                    if self.inhouse_gunluk_mod:
+                        adaylar = [vardiya for vardiya in adaylar if vardiya in self.takim_kapasitesi]
+                    if sadece_acik_vardiyalara:        # yalnız MIP'in açtığı vardiyalar
+                        adaylar = [vardiya for vardiya in adaylar if mip_inhouse_plani.get(vardiya, 0) > 0]
+                    # Sabit kişili vardiyalara (gold 00:00) ekleme yapılmaz (K2C)
+                    adaylar = [vardiya for vardiya in adaylar
+                               if baslangic_saati_duzelt(kapsama[vardiya]['start']) not in self.sabit_kisi_kurali]
+                    # Her pencerenin adayları: başlangıç saati pencere aralığında olanlar
+                    pencere_adaylari = {pencere['name']: [vardiya for vardiya in adaylar
+                                                          if pencere['start'] <= kapsama[vardiya]['start'] <= pencere['end']]
+                                        for pencere in pencereler}
+                    # Hiçbir pencerede aday yoksa bütün adaylar tek pencere sayılır
+                    if not any(pencere_adaylari.values()):
+                        kullanilan_pencereler = [{'name': 'fallback', 'start': '00:00', 'end': '23:59', 'ratio': 1.0}]
+                        pencere_adaylari = {'fallback': adaylar}
+                    else:
+                        kullanilan_pencereler = pencereler
+                    if inhouse_yontemi == 'kap_dengeli':
+                        # Denge hedefine göre "en işe yarayan" vardiya; kapalı vardiya en az kişi eşiğiyle açılır
+                        ilk_gun_ayarlari = self.gun_ayarlari[hafta_ici_gunleri[0]]
+                        saat_istisnalari = ilk_gun_ayarlari.get('min_per_shift_overrides', {}) or {}
+                        # Haftanın ortalama hedefi {slot: kişi} (MIP'teki dengeyle aynı ölçü)
+                        ortalama_hedef = {}
+                        for gun in hafta_ici_gunleri:
+                            for slot in GUNUN_SLOTLARI:
+                                hedef = self.hedef_kisi(self.cagri[gun].get(slot, 0), self.ihtiyac[gun].get(slot, 0),
+                                                        slot, self.gun_ayarlari[gun], taban=False)
+                                if hedef:
+                                    ortalama_hedef[slot] = ortalama_hedef.get(slot, 0) + hedef / hafta_ici_gun_sayisi
+                        haftalik_inhouse_eki = inhouse_hedefe_gore_dagit(
+                            dagitilacak_inhouse, kullanilan_pencereler, pencere_adaylari, adaylar,
+                            mip_inhouse_plani, kapsama, ortalama_hedef, ortalama_sahadaki,
+                            lambda vardiya: saat_istisnalari.get(kapsama[vardiya]['start'],
+                                                                 ilk_gun_ayarlari['min_per_shift']),
+                            verbose=verbose)
+                    else:
+                        # rr_first: pencerelere oranla böl, her pencerede önce açığı kapat
+                        for pencere_adi, pay in pencere_paylari(dagitilacak_inhouse, kullanilan_pencereler,
+                                                                pencere_adaylari).items():
+                            if pay <= 0:
+                                continue
+                            eklenenler = havuz_icinde_dagit(pay, pencere_adaylari[pencere_adi], kapsama,
+                                                            ortalama_ihtiyac, mip_inhouse_plani,
+                                                            ortalama_sahadaki, yontem)
+                            for vardiya, kisi in eklenenler.items():
+                                if kisi > 0:
+                                    haftalik_inhouse_eki[vardiya] = haftalik_inhouse_eki.get(vardiya, 0) + kisi
+                # En az kişi onarımı (yalnız rr_first): dağıtım kapalı bir vardiyaya eşiğin altında
+                # kişi koyduysa, bu kişiler en kalabalık inhouse vardiyasına taşınır.
+                # kap_dengeli'de gerekmez; orada kapalı vardiya zaten eşikle açılıyor.
+                if haftalik_inhouse_eki and inhouse_yontemi != 'kap_dengeli':
+                    ilk_gun_ayarlari = self.gun_ayarlari[hafta_ici_gunleri[0]]
+                    son_kisi = {vardiya: mip_inhouse_plani.get(vardiya, 0) + haftalik_inhouse_eki.get(vardiya, 0)
+                                for vardiya in set(mip_inhouse_plani) | set(haftalik_inhouse_eki)}
+                    en_kalabalik = max(son_kisi, key=lambda vardiya: son_kisi[vardiya])
+                    for vardiya in list(haftalik_inhouse_eki):
+                        esik = (ilk_gun_ayarlari.get('min_per_shift_overrides', {}) or {}).get(
+                            kapsama[vardiya]['start'], ilk_gun_ayarlari['min_per_shift'])
+                        # MIP'te kapalıydı ve eşiğin altında kişi aldıysa → en kalabalığa taşı
+                        if (vardiya != en_kalabalik and esik and 0 < son_kisi[vardiya] < esik
+                                and mip_inhouse_plani.get(vardiya, 0) == 0):
+                            haftalik_inhouse_eki[en_kalabalik] = (haftalik_inhouse_eki.get(en_kalabalik, 0)
+                                                                  + haftalik_inhouse_eki.pop(vardiya))
+                # Aynı eki 5 hafta içi güne yaz
+                for gun in hafta_ici_gunleri:
+                    for vardiya, kisi in haftalik_inhouse_eki.items():
+                        atama[gun][vardiya] = atama[gun].get(vardiya, 0) + kisi
+                        self.dagitilan_kisi[gun] += kisi
+
+            # Ortak sette dağıtıcı yalnız haftanın AÇIK outsource vardiyalarına ekler
+            if self.outsource_ortak_set:
+                acik_outsource = {vardiya for vardiya in outsource
+                                  if vardiya in self.acik_hafta and int(round(value(self.acik_hafta[vardiya]) or 0)) == 1}
+            else:
+                acik_outsource = None
+
+            # Haftalık hedeften kalan pay: günlük pay yuvarlandığı için gün gün eklenen
+            # toplam hedefi aşabiliyordu; kalan pay gün gün düşülür, hedef aşılmaz.
+            kalan_outsource_butcesi = ((int(butce) - sum(info_per_day[gun]['total_outsource_kisi'] for gun in gunler))
+                                       if butce is not None else None)
+            kalan_pt_hedefi = ((haftalik_pt_hedefi - sum(info_per_day[gun]['total_part_time_kisi'] for gun in gunler))
+                               if (pt and self.pt_kisi_sayisi > 0 and pt_dagitilsin) else None)
+
+            # ---- 3) GÜN GÜN: outsource ve PT eklemesi ----
+            for gun in hafta_ici_gunleri:
+                gunun_bilgisi = info_per_day[gun]
+                eklenecek_inhouse = 0                  # inhouse yukarıda haftalık dağıtıldı
+                eklenecek_outsource = (max(0, outsource_gunluk_kadro - gunun_bilgisi['total_outsource_kisi'])
+                                       if outsource_dagitilsin else 0)
+                eklenecek_pt = max(0, pt_gunluk_kadro - gunun_bilgisi['total_part_time_kisi']) if pt_dagitilsin else 0
+                # Haftalık hedeften kalanı aşma
+                if kalan_outsource_butcesi is not None:
+                    eklenecek_outsource = max(0, min(eklenecek_outsource, kalan_outsource_butcesi))
+                if kalan_pt_hedefi is not None:
+                    eklenecek_pt = max(0, min(eklenecek_pt, kalan_pt_hedefi))
+                if eklenecek_inhouse <= 0 and eklenecek_outsource <= 0 and eklenecek_pt <= 0:
+                    continue
+
+                gunun_atamasi = atama[gun]
+                # Bu günün slot bazında sahadaki kişisi (dağıtıcı ekledikçe günceller)
+                sahadaki_kisi = dict(gunun_bilgisi['fiili_by_slot'])
+                # Üç ayrı havuz: inhouse → inhouse vardiyalarına, outsource → outsource'a, PT → PT'ye
+                for eklenecek, havuz in ((eklenecek_inhouse, inhouse), (eklenecek_outsource, outsource),
+                                         (eklenecek_pt, pt)):
+                    if eklenecek <= 0:
+                        continue
+                    # Adaylar: (istenirse yalnız açık vardiyalar) ve sabit kişili vardiyalar hariç (K2C)
+                    adaylar = [vardiya for vardiya in havuz
+                               if ((not sadece_acik_vardiyalara) or gunun_atamasi.get(vardiya, 0) > 0)
+                               and baslangic_saati_duzelt(kapsama[vardiya]['start']) not in self.sabit_kisi_kurali]
+                    if havuz is outsource and acik_outsource is not None:
+                        adaylar = [vardiya for vardiya in adaylar if vardiya in acik_outsource]
+                    if not adaylar:
+                        continue
+                    pencere_adaylari = {pencere['name']: [vardiya for vardiya in adaylar
+                                                          if pencere['start'] <= kapsama[vardiya]['start'] <= pencere['end']]
+                                        for pencere in pencereler}
+                    # Pencerelerde aday yoksa: izin varsa bütün adaylar tek pencere, yoksa bu havuz atlanır
+                    if not any(pencere_adaylari.values()):
+                        if not dagitim.get('fallback_all', True):
+                            continue
+                        kullanilan_pencereler = [{'name': 'fallback', 'start': '00:00',
+                                                  'end': '23:59', 'ratio': 1.0}]
+                        pencere_adaylari = {'fallback': adaylar}
+                    else:
+                        kullanilan_pencereler = pencereler
+                    paylar = pencere_paylari(eklenecek, kullanilan_pencereler, pencere_adaylari)   # pencere → kişi
+                    # Her pencerenin payını o pencerenin adaylarına dağıt
+                    for pencere in kullanilan_pencereler:
+                        pay = paylar.get(pencere['name'], 0)
+                        if pay <= 0:
+                            continue
+                        eklenenler = havuz_icinde_dagit(pay, pencere_adaylari[pencere['name']], kapsama,
+                                                        self.ihtiyac[gun], gunun_atamasi, sahadaki_kisi, yontem)
+                        for vardiya, kisi in eklenenler.items():
+                            if kisi > 0:
+                                gunun_atamasi[vardiya] = gunun_atamasi.get(vardiya, 0) + kisi
+                                self.dagitilan_kisi[gun] += kisi
+                                # Eklenen kişi haftalık hedeften kalandan düşülür
+                                if havuz is outsource and kalan_outsource_butcesi is not None:
+                                    kalan_outsource_butcesi -= kisi
+                                elif havuz is pt and kalan_pt_hedefi is not None:
+                                    kalan_pt_hedefi -= kisi
+                # ---- outsource en az kişi onarımı ----
+                # Dağıtıcı K2'nin "vardiya ya 0 ya en az N" kuralını bilmez. Eşiğin altında
+                # kalan outsource vardiyalarının kişileri en kalabalık outsource vardiyasına taşınır.
+                gunun_ayarlari = self.gun_ayarlari[gun]
+                varsayilan_esik = gunun_ayarlari['min_per_shift']
+                saat_istisnalari = gunun_ayarlari.get('min_per_shift_overrides', {}) or {}
+                acik_outsource_vardiyalari = [vardiya for vardiya in outsource if gunun_atamasi.get(vardiya, 0) > 0]
+                if len(acik_outsource_vardiyalari) >= 2:
+                    en_kalabalik = max(acik_outsource_vardiyalari, key=lambda vardiya: gunun_atamasi[vardiya])
+                    for vardiya in acik_outsource_vardiyalari:
+                        if vardiya == en_kalabalik:
+                            continue
+                        esik = saat_istisnalari.get(kapsama[vardiya]['start'], varsayilan_esik)
+                        if esik and 0 < gunun_atamasi[vardiya] < esik:
+                            gunun_atamasi[en_kalabalik] += gunun_atamasi[vardiya]
+                            del gunun_atamasi[vardiya]
+
+                if verbose and self.dagitilan_kisi[gun]:
+                    log.info(f"   + surplus [{gun}]: in(haftalık)={sum(haftalik_inhouse_eki.values())} "
+                             f"out={eklenecek_outsource} pt={eklenecek_pt} "
+                             f"-> {self.dagitilan_kisi[gun]} kisi dagitildi")
+
+            # ---- 4) slot alanlarını günler sırasıyla yeniden kur (sarkanlar zincirleme değişir) ----
+            for gun in gunler:
+                dun = self.onceki_gun.get(gun)
+                self.slot_alanlarini_yeniden_kur(gun, atama[dun] if dun else None)
+
+        # Her güne kaç kişi dağıtıldığı (dağıtım kapalıysa 0)
+        for gun in gunler:
+            info_per_day[gun]['surplus_total_added'] = self.dagitilan_kisi[gun]
+
+    # =====================================================================
+    # ÖZET: haftanın sonucu ve hangi kuralın ne kadar esnediği
+    # =====================================================================
+    def ozet(self):
+        """Haftanın özeti. Aylık notebook her hafta sonunda ozeti_yazdir(ozet) ile ekrana basar.
+
+        Eksik, fazla ve dağıtım sonrası sayılar SON plandan (fazla kadro eklendikten
+        sonra) hesaplanır; MIP değişkenleri dağıtımdan sonra güncel değildir.
+        Sözlüğün anahtar adları notebook ve Excel tarafından okunur; değiştirmeyin.
+        """
+        gunler, gunluk_plan, atama, kapsama = self.gunler, self.info_per_day, self.atama, self.kapsama
+        hafta_ici_gunleri = self.hafta_ici_gunleri
+        dagitim_acik = self.dagitim_ayarlari.get('enabled', False) and hafta_ici_gunleri
+        outsource_toplami = sum(gunluk_plan[gun]['total_outsource_kisi'] for gun in gunler)
+        pt_toplami = sum(gunluk_plan[gun]['total_part_time_kisi'] for gun in gunler)
+
+        def gunun_denge_ozeti(gun):
+            """Günün denge özeti son plandan: {'alt': eksik, 'ust': fazla, 'K': toplam hedef}"""
+            gunun_slotlari = [(slot, bilgi) for (denge_gunu, slot), bilgi in self.denge_degiskenleri.items()
+                              if denge_gunu == gun]
+            sahadaki = gunluk_plan[gun]['fiili_by_slot']
+            return {'alt': round(sum(max(0.0, bilgi['K'] - sahadaki.get(slot, 0)) for slot, bilgi in gunun_slotlari), 1),
+                    'ust': round(sum(max(0.0, sahadaki.get(slot, 0) - bilgi['K']) for slot, bilgi in gunun_slotlari), 1),
+                    'K': round(sum(bilgi['K'] for slot, bilgi in gunun_slotlari), 1)}
+
+        def gunun_kapsama_orani(gun):
+            """1 − eksik ÷ ihtiyaç (ihtiyaç yoksa None)"""
+            if not any(kisi > 0 for kisi in self.ihtiyac[gun].values()):
+                return None
+            toplam_ihtiyac = sum(kisi for kisi in self.ihtiyac[gun].values() if kisi > 0)
+            return round(1 - gunluk_plan[gun]['total_shortfall'] / max(1e-9, toplam_ihtiyac), 4)
+
+        ertesi = self.ertesi_gun_ozeti
+        devrik = self.devrik_bilgisi
+        return {
+            'durum': self.durum,                       # çözücü durumu ('Optimal' …)
+            'sol_status': self.sol_status,             # 1 = en iyisi kanıtlandı, 2 = süre doldu (geçerli ama kanıtsız)
+            'sure_sn': self.sure,                      # çözüm süresi
+            'kuyruk': self.queue,
+            'gun_sayisi': len(gunler),
+            'tarih_aralik': (gunler[0], gunler[-1]),
+            'hafta': ayin_kacinci_haftasi(gunler[0]),  # ayın kaçıncı haftası
+            'amac': round(value(self.problem.objective) or 0, 1),   # toplam maliyet + ceza
+            'kapsama_acik': {gun: gunluk_plan[gun]['total_shortfall'] for gun in gunler},   # gün → eksik kişi-slot
+            'rr_fazla': {gun: gunluk_plan[gun]['rr_total_excess'] for gun in gunler},       # gün → fazla kişi-slot
+            'olcu': self.olcu,                         # 'kap' / 'erlang' (denge hedefinin ölçüsü)
+            'erlang_buffer': (self.erlang_buffer if self.olcu == 'erlang' else None),
+            # hafta sonu outsource oran bandı sapması
+            'oran_sapma': {gun: round((value(altinda) or 0) + (value(ustunde) or 0), 2)
+                           for gun, (altinda, ustunde) in self.oran_sapmasi.items()},
+            'adam_gun_butce': self.outsource_butcesi,  # outsource haftalık kişi-gün bütçesi
+            'adam_gun_hedef': (self.butce_sapmasi[2] if self.butce_sapmasi else None),
+            'outsource_kisi': self.outsource_gunluk_tavan,   # outsource günlük tavan
+            'outsource_gun_max': (max(gunluk_plan[gun]['total_outsource_kisi'] for gun in gunler)
+                                  if self.outsource_gunluk_tavan is not None else None),
+            'adam_gun_sapma': (abs(outsource_toplami - self.butce_sapmasi[2]) if self.butce_sapmasi else 0),
+            'adam_gun_kullanilan': outsource_toplami,
+            'pt_hedef': (self.pt_sapmasi[2] if self.pt_sapmasi else None),   # haftalık PT kişi-gün hedefi
+            'pt_gerceklesen': pt_toplami,
+            'pt_sapma': (abs(pt_toplami - self.pt_sapmasi[2]) if self.pt_sapmasi else 0),
+            'alt_kuyruk_kurulamayan': self.kurulamayan_alt_kuyruk,
+            'toplam_kisi': {gun: gunluk_plan[gun]['total_kisi'] for gun in gunler},
+            'yayma_ceza': self.yayma_cezasi,
+            # grup → en kalabalık vardiyanın kişisi
+            'yayma_zarf': {grup: int(round(value(zarf) or 0)) for grup, zarf in self.yayma_zarflari.items()},
+            'surplus_dagitilan': dict(self.dagitilan_kisi),   # gün → dağıtılan fazla kişi
+            'out_kadro_gun': (self.outsource_gunluk_kadro if dagitim_acik else None),
+            'inhouse_mod': ('gunluk' if self.inhouse_gunluk_mod else 'sabit'),
+            # günlük modda takım kapasiteleri (haftalık en yüksek kişi > 0 olanlar)
+            'inhouse_kapasite': ({vardiya: max(atama[gun].get(vardiya, 0) for gun in hafta_ici_gunleri)
+                                  for vardiya in self.takim_kapasitesi
+                                  if max(atama[gun].get(vardiya, 0) for gun in hafta_ici_gunleri) > 0}
+                                 if self.takim_kapasitesi else {}),
+            # hafta içi açık outsource vardiyaları (ortak set)
+            'outsource_hafta_seti': (sorted(vardiya for vardiya in self.outsource_vardiyalar
+                                            if vardiya in self.acik_hafta
+                                            and int(round(value(self.acik_hafta[vardiya]) or 0)) == 1)
+                                     if self.outsource_ortak_set else None),
+            'rr_gun': {gun: gunun_kapsama_orani(gun) for gun in gunler},   # gün → Erlang karşılama oranı
+            'pt_kadro_gun': (self.pt_gunluk_kadro if dagitim_acik else None),
+            # 'şirket|gün' → açık (cezalı) vardiya sayısı
+            'vardiya_acma': ({f"{sirket}|{gun}": int(round(sum(value(acik) or 0 for acik in aciklar)))
+                              for (sirket, gun), aciklar in self.acilan_vardiyalar.items()}
+                             if self.acilan_vardiyalar else None),
+            # Denge, son plandan: gün → {'alt': eksik, 'ust': fazla, 'K': toplam hedef}
+            'kap_denge': ({gun: gunun_denge_ozeti(gun) for gun in gunler} if self.denge_acik else None),
+            # Ertesi güne bakış: istenen kişi, karşılanamayan, hedef üstü
+            'ertesi_gun': ({'tarih': ertesi['tarih'], 'baz': ertesi['baz'], 'hedef': ertesi['hedef'],
+                            'acik': {slot: round(value(degisken) or 0, 1)
+                                     for slot, degisken in ertesi['karsilanamayan'].items()},
+                            'fazla': {slot: round(value(degisken) or 0, 1)
+                                      for slot, degisken in ertesi['hedef_ustu'].items()}}
+                           if ertesi else None),
+            # Devrik hafta: önceki aydaki ve bu planlamadaki inhouse dağılımı
+            'devrik': ({'gunler': devrik['gunler'], 'kaynak': devrik['kaynak'], 'baz': devrik['baz'],
+                        'kadro': devrik['kadro'], 'yeni_vardiya': devrik['yeni'],
+                        'once': dict(devrik['hedef']),
+                        'sonra': {vardiya: atama[devrik['gunler'][0]].get(vardiya, 0) for vardiya in devrik['hedef']}}
+                       if devrik else None),
+            # Sabit kişi kuralı (K2C): başlangıç → (hedef, {gün: son plandaki kişi})
+            'vardiya_sabit_kisi': ({baslangic_saati: (int(kural['kisi']),
+                                                      {gun: sum(kisi for vardiya, kisi in atama[gun].items()
+                                                                if baslangic_saati_duzelt(kapsama[vardiya]['start'])
+                                                                == baslangic_saati)
+                                                       for gun in gunler})
+                                    for baslangic_saati, kural in self.sabit_kisi_kurali.items()}
+                                   if self.sabit_kisi_kurali else None),
+        }

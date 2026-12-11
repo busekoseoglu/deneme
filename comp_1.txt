@@ -1,11 +1,3 @@
-    # Kitle gece (00-06) mola ve kayıp payı — deneme
-    for gun_tipi_adi in ('hafta_ici', 'cumartesi', 'pazar'):
-        for saat in range(0, 7):
-            config['kitle']['gun_tipleri'][gun_tipi_adi]['shrinkage'][saat] = 0.15
-            config['kitle']['gun_tipleri'][gun_tipi_adi]['kapasite_kaybi'][saat] = 0.15
-
-
-
 for gun_tipi_adi in ('hafta_ici', 'cumartesi', 'pazar'):
-    for saat in range(3, 7):          # 03:00-06:59: yalnız 00:00 vardiyasının taşıdığı saatler
-        CONFIG['kitle']['gun_tipleri'][gun_tipi_adi]['shrinkage'][saat] = 0.25
+    CONFIG['kitle']['gun_tipleri'][gun_tipi_adi]['shrinkage'][6] = 0.20   # 06:00-06:59
+CONFIG['kitle']['kapsama_gece'] = 6000.0      # kitle gecesinde eksik bırakma cezası (genel 3.000)

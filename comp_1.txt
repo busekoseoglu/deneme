@@ -1,42 +1,68 @@
-import pickle
+    # ===== 2026-12-11 EKLENEN - GECE VARDIYASI TAM TALEP (SOFT) =====
+    "ENABLE_GECE_TAM_TALEP": True,
+    "GECE_TAM_TALEP_BASLANGIC": ["00:00"],
+    "GECE_TAM_TALEP_W": 5000000,
+    # =======================================================
 
-ESKI_PICKLE = 'm1_2026_11_xxxxx_eski.pkl'      # bölünmemiş eski kod
-YENI_PICKLE = 'm1_2026_11_yyyyy.pkl'           # yeni notebook (HÜCRE 6'daki "pickle dosyası:" satırı)
 
-with open(ESKI_PICKLE, 'rb') as dosya:
-    eski = pickle.load(dosya)
-with open(YENI_PICKLE, 'rb') as dosya:
-    yeni = pickle.load(dosya)
 
-def gunun_plani(sonuc, gun, kuyruk):
-    """O gün o kuyruğun mip_info'su (yoksa boş sözlük)"""
-    return (((sonuc.get(gun) or {}).get(kuyruk) or {}).get('mip_info')) or {}
 
-print(f"gün sayısı: eski {len(eski)} · yeni {len(yeni)}")
-print(f"yalnız eskide olan günler: {sorted(set(eski) - set(yeni))}")
-print(f"yalnız yenide olan günler: {sorted(set(yeni) - set(eski))}")
+# ===== 2026-12-11 EKLENEN - GECE VARDIYASI TAM TALEP (SOFT) =====
+ENABLE_GECE_TAM_TALEP = CONFIG["ENABLE_GECE_TAM_TALEP"]
+GECE_TAM_TALEP_BASLANGIC = CONFIG["GECE_TAM_TALEP_BASLANGIC"]
+GECE_TAM_TALEP_W = CONFIG["GECE_TAM_TALEP_W"]
+# =======================================================
 
-ortak_gunler = sorted(set(eski) & set(yeni))
-kuyruk_listesi = sorted({kuyruk for gun in ortak_gunler for kuyruk in (eski[gun] or {})})
-farkli_gunler = []
-# 1) Kuyruk bazında ay toplamı: kişi-gün ve eksik
-for kuyruk in kuyruk_listesi:
-    eski_kisi = sum(sum(gunun_plani(eski, gun, kuyruk).get('assignments', {}).values()) for gun in ortak_gunler)
-    yeni_kisi = sum(sum(gunun_plani(yeni, gun, kuyruk).get('assignments', {}).values()) for gun in ortak_gunler)
-    eski_eksik = sum(gunun_plani(eski, gun, kuyruk).get('total_shortfall', 0) for gun in ortak_gunler)
-    yeni_eksik = sum(gunun_plani(yeni, gun, kuyruk).get('total_shortfall', 0) for gun in ortak_gunler)
-    print(f"  {kuyruk:<9} kişi-gün eski {eski_kisi} · yeni {yeni_kisi}   eksik eski {eski_eksik} · yeni {yeni_eksik}")
 
-# 2) Gün gün vardiya atamaları
-for gun in ortak_gunler:
-    for kuyruk in kuyruk_listesi:
-        eski_atama = {vardiya: kisi for vardiya, kisi in gunun_plani(eski, gun, kuyruk).get('assignments', {}).items() if kisi}
-        yeni_atama = {vardiya: kisi for vardiya, kisi in gunun_plani(yeni, gun, kuyruk).get('assignments', {}).items() if kisi}
-        if eski_atama != yeni_atama:
-            farkli_gunler.append(gun)
-            farkli_vardiyalar = sorted(vardiya for vardiya in set(eski_atama) | set(yeni_atama)
-                                       if eski_atama.get(vardiya, 0) != yeni_atama.get(vardiya, 0))
-            print(f"  {gun} {kuyruk}: eski {sum(eski_atama.values())} · yeni {sum(yeni_atama.values())} kişi · "
-                  + ', '.join(f"{vardiya} {eski_atama.get(vardiya, 0)}→{yeni_atama.get(vardiya, 0)}"
-                              for vardiya in farkli_vardiyalar[:5]))
-print("✓ atamada fark yok" if not farkli_gunler else f"⚠ {len(farkli_gunler)} gün-kuyrukta fark var")
+
+
+# %% [KISIT] - GECE VARDİYASI TAM TALEP (SOFT)
+# 2026-12-11 iş birimi: gece talebi küçük, ±1 kişi çok şey değiştiriyor. GECE_TAM_TALEP_BASLANGIC'ta (00:00) başlayan
+# vardiyada her gün (hafta içi + hafta sonu) atanan kişi = talep. Eksik / fazla her kişi GECE_TAM_TALEP_W (OBJECTIVE).
+# Coverage buffer'ı (BUFFER_RATE) küçük sayıda ±1 kişiyi ucuz bırakıyordu; bu kural onu kapatır. Gece haftasından
+# (GECE_HAFTASI_W) pahalı: hafta içi talep bir gün farklıysa gece haftası o gün bozulabilir.
+for _p in ("ENABLE_GECE_TAM_TALEP", "GECE_TAM_TALEP_BASLANGIC", "GECE_TAM_TALEP_W"):
+    if _p not in globals():
+        raise SystemExit(f"CONFIG'de tanımlı olmalı: {_p} -> [CONFIG] hücresini çalıştır.")
+
+gece_tam_talep_sapma = {}   # (ds, v) -> (eksik, fazla) IntVar, OBJECTIVE okur
+if ENABLE_GECE_TAM_TALEP:
+    _gt_bas = {str(b).strip()[:5] for b in GECE_TAM_TALEP_BASLANGIC}
+    for ds in PLAN_GUNLER:
+        for v in gun_vardiyalari.get(ds, []):
+            if (ds, v) not in saat or str(saat[(ds, v)][0]).strip()[:5] not in _gt_bas:
+                continue
+            _xs = [x[(str(a).strip(), ds, v)] for a in AGENTS if (str(a).strip(), ds, v) in x]
+            _e = model.NewIntVar(0, len(AGENTS), f"gt_eksik_{ds}_{v}")
+            _f = model.NewIntVar(0, len(AGENTS), f"gt_fazla_{ds}_{v}")
+            model.Add(sum(_xs) + _e - _f == int(talep.get((ds, v), 0)))
+            gece_tam_talep_sapma[(ds, v)] = (_e, _f)
+print("ENABLE_GECE_TAM_TALEP:", ENABLE_GECE_TAM_TALEP, "| başlangıç:", list(GECE_TAM_TALEP_BASLANGIC),
+      "| W:", GECE_TAM_TALEP_W, "| kova:", len(gece_tam_talep_sapma))
+
+
+
+
+# ===== 2026-12-11 EKLENEN - GECE VARDIYASI TAM TALEP =====
+for _e, _f in globals().get("gece_tam_talep_sapma", {}).values():
+    objective_terms.append(GECE_TAM_TALEP_W * (_e + _f))
+# =========================================================
+
+
+
+
+
+
+# %% [KONTROL] - GECE VARDİYASI TAM TALEP [RAPOR/SOFT]
+# 2026-12-11. GECE_TAM_TALEP_BASLANGIC'ta (00:00) başlayan vardiyada atanan kişi talepten sapan günler.
+# Ön koşul: [KISIT] - GECE VARDİYASI TAM TALEP, [KONTROL] - ÇÖZÜMÜ ÇIKAR + ORTAK YARDIMCILAR
+_gt_rows = []
+for (ds, v), (_e, _f) in sorted(globals().get("gece_tam_talep_sapma", {}).items()):
+    if V(_e) or V(_f):
+        _gt_rows.append({"tarih": ds, "gun": DAY_TR[pd.to_datetime(ds).weekday()], "vardiya": v,
+                         "talep": int(talep.get((ds, v), 0)), "eksik": int(V(_e)), "fazla": int(V(_f))})
+gece_tam_talep_df = pd.DataFrame(_gt_rows)
+kaydet("Gece vardiyası talepten sapma (kişi-gün)",
+       0 if gece_tam_talep_df.empty else int(gece_tam_talep_df[["eksik", "fazla"]].sum().sum()), tur="SOFT")
+if not gece_tam_talep_df.empty:
+    print(gece_tam_talep_df.to_string(index=False))

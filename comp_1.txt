@@ -1,68 +1,8 @@
-    # ===== 2026-12-11 EKLENEN - GECE VARDIYASI TAM TALEP (SOFT) =====
-    "ENABLE_GECE_TAM_TALEP": True,
-    "GECE_TAM_TALEP_BASLANGIC": ["00:00"],
-    "GECE_TAM_TALEP_W": 5000000,
-    # =======================================================
-
-
-
-
-# ===== 2026-12-11 EKLENEN - GECE VARDIYASI TAM TALEP (SOFT) =====
-ENABLE_GECE_TAM_TALEP = CONFIG["ENABLE_GECE_TAM_TALEP"]
-GECE_TAM_TALEP_BASLANGIC = CONFIG["GECE_TAM_TALEP_BASLANGIC"]
-GECE_TAM_TALEP_W = CONFIG["GECE_TAM_TALEP_W"]
-# =======================================================
-
-
-
-
-# %% [KISIT] - GECE VARDİYASI TAM TALEP (SOFT)
-# 2026-12-11 iş birimi: gece talebi küçük, ±1 kişi çok şey değiştiriyor. GECE_TAM_TALEP_BASLANGIC'ta (00:00) başlayan
-# vardiyada her gün (hafta içi + hafta sonu) atanan kişi = talep. Eksik / fazla her kişi GECE_TAM_TALEP_W (OBJECTIVE).
-# Coverage buffer'ı (BUFFER_RATE) küçük sayıda ±1 kişiyi ucuz bırakıyordu; bu kural onu kapatır. Gece haftasından
-# (GECE_HAFTASI_W) pahalı: hafta içi talep bir gün farklıysa gece haftası o gün bozulabilir.
-for _p in ("ENABLE_GECE_TAM_TALEP", "GECE_TAM_TALEP_BASLANGIC", "GECE_TAM_TALEP_W"):
-    if _p not in globals():
-        raise SystemExit(f"CONFIG'de tanımlı olmalı: {_p} -> [CONFIG] hücresini çalıştır.")
-
-gece_tam_talep_sapma = {}   # (ds, v) -> (eksik, fazla) IntVar, OBJECTIVE okur
-if ENABLE_GECE_TAM_TALEP:
-    _gt_bas = {str(b).strip()[:5] for b in GECE_TAM_TALEP_BASLANGIC}
-    for ds in PLAN_GUNLER:
-        for v in gun_vardiyalari.get(ds, []):
-            if (ds, v) not in saat or str(saat[(ds, v)][0]).strip()[:5] not in _gt_bas:
-                continue
-            _xs = [x[(str(a).strip(), ds, v)] for a in AGENTS if (str(a).strip(), ds, v) in x]
-            _e = model.NewIntVar(0, len(AGENTS), f"gt_eksik_{ds}_{v}")
-            _f = model.NewIntVar(0, len(AGENTS), f"gt_fazla_{ds}_{v}")
-            model.Add(sum(_xs) + _e - _f == int(talep.get((ds, v), 0)))
-            gece_tam_talep_sapma[(ds, v)] = (_e, _f)
-print("ENABLE_GECE_TAM_TALEP:", ENABLE_GECE_TAM_TALEP, "| başlangıç:", list(GECE_TAM_TALEP_BASLANGIC),
-      "| W:", GECE_TAM_TALEP_W, "| kova:", len(gece_tam_talep_sapma))
-
-
-
-
-# ===== 2026-12-11 EKLENEN - GECE VARDIYASI TAM TALEP =====
-for _e, _f in globals().get("gece_tam_talep_sapma", {}).values():
-    objective_terms.append(GECE_TAM_TALEP_W * (_e + _f))
-# =========================================================
-
-
-
-
-
-
-# %% [KONTROL] - GECE VARDİYASI TAM TALEP [RAPOR/SOFT]
-# 2026-12-11. GECE_TAM_TALEP_BASLANGIC'ta (00:00) başlayan vardiyada atanan kişi talepten sapan günler.
-# Ön koşul: [KISIT] - GECE VARDİYASI TAM TALEP, [KONTROL] - ÇÖZÜMÜ ÇIKAR + ORTAK YARDIMCILAR
-_gt_rows = []
-for (ds, v), (_e, _f) in sorted(globals().get("gece_tam_talep_sapma", {}).items()):
-    if V(_e) or V(_f):
-        _gt_rows.append({"tarih": ds, "gun": DAY_TR[pd.to_datetime(ds).weekday()], "vardiya": v,
-                         "talep": int(talep.get((ds, v), 0)), "eksik": int(V(_e)), "fazla": int(V(_f))})
-gece_tam_talep_df = pd.DataFrame(_gt_rows)
-kaydet("Gece vardiyası talepten sapma (kişi-gün)",
-       0 if gece_tam_talep_df.empty else int(gece_tam_talep_df[["eksik", "fazla"]].sum().sum()), tur="SOFT")
-if not gece_tam_talep_df.empty:
-    print(gece_tam_talep_df.to_string(index=False))
+Model-2 · df_onceki — önceki ay çizelgesi (KİŞİ bazlı)										
+Tanecik: 1 satır = agent × gün. Ayın sınır haftası için (11 saat dinlenme, haftalık off, tip kilidi, gece sırası).										
+YENİ istenen: tablo 'onceki_ay_kisi' · gönderen: IT · 1 satır = agent × gün · önceki ayın tamamı (sağdaki mavi başlıklı kolonlar)										
+										
+Kolon	Açıklama / değerler	Veri türü	Örnek değer · nasıl yazılmalı	Dikkat edilmesi gerekenler	Nerede kullanılıyor (model · hücre)	YENİ kolon	YENİ veri türü	YENİ örnek	YENİ kural / açıklama	Kod değişikliği
+agent_user_code	Agent kimliği	metin	'U111111'  · büyük/küçük FARK EDER	—	Model-2 · H3, H8C, H14F, H19E, H28B	agent_user_code	VARCHAR	U111111	—	Hayır
+tarih	Gün	tarih	'2026-11-30' ya da DATE  · DATE tipiyle gelirse sorun yok; METİN gelirse YYYY-AA-GG (gün.ay metni ilk satıra göre ay/gün karışık okunur: '01.12.2026' → 12 Ocak)	En az önceki ayın son ISO haftası.	Model-2 · H8C, H19E	tarih	DATE	2026-11-30	—	Hayır
+vardiya	'09:00-18:00' | off | izin | off_t | off_t2	metin	'09:00-18:00' · 'off' · 'izin' · 'off_t' · gece '00:00-08:00'  · boşluksuz yaz	Gece '00:00-08:00' yazılmalı; '24:00-08:00' 11 saat kuralını bozar → INFEASIBLE.	Model-2 · H8C, H14F, H19E, H20I, H28B	vardiya	VARCHAR	09:00-18:00 · 00:00-08:00 · off · izin · off_t · off_t2	Çalışılan gün vardiya, diğerleri tip	Hayır

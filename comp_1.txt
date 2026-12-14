@@ -1,15 +1,6 @@
-import pickle
-ESKI_PKL = 'm1_2026_12_....pkl'          # eski dosyanın adı
-with open(ESKI_PKL, 'rb') as dosya:
-    eski = pickle.load(dosya)
-
-ortak_gunler = sorted(set(eski) & set(results))
-print(f"eski {len(eski)} gün · yeni {len(results)} gün · ortak {len(ortak_gunler)}")
-farklar = []
-for gun in ortak_gunler:                          # her gün
-    for kuyruk in results[gun]:                   # her kuyruk
-        eski_atama = eski[gun].get(kuyruk, {}).get('mip_info', {}).get('assignments')
-        yeni_atama = results[gun][kuyruk]['mip_info']['assignments']
-        if eski_atama != yeni_atama:              # vardiya atamaları farklıysa
-            farklar.append((gun, kuyruk))
-print('ATAMALAR AYNI' if not farklar else f"{len(farklar)} gün-kuyruk farklı: {farklar[:10]}")
+eski_ayar = eski['2026-12-21']['kitle']['_config']
+yeni_ayar = results['2026-12-21']['kitle']['_config']
+for bolum in sorted(set(eski_ayar) | set(yeni_ayar)):        # her config bölümü
+    if eski_ayar.get(bolum) != yeni_ayar.get(bolum):         # farklı olan bölüm
+        print('FARKLI:', bolum)
+print('kontrol bitti')

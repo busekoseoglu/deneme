@@ -18,6 +18,28 @@
 
 
 
+# %% [HÜCRE 1] — Importlar + ay + log
+import logging
+
+import aylik_cozum
+import kayit
+import rapor
+import veri
+from main import log_ayarla, ayarlari_hazirla, ELLE_GECE_VARDIYALARI, devrik_metni
+from config_unified_v3_12 import kuyruklar
+from weekly_pipeline_unified_v3_12 import aht_tablosunu_yukle
+
+YIL = 2026
+AY = 12
+
+# Model mesajları notebook'a VE loglar/ klasöründe bu koşunun dosyasına yazılır (main.py ile aynı)
+LOG_DOSYASI = log_ayarla(YIL, AY)
+log = logging.getLogger('notebook')
+log.info(f"log dosyası: {LOG_DOSYASI}")
+
+
+
+
 
 
 # %% [HÜCRE 6] — Çöz (girdiler son versiyonla aynıysa kayıtlı çıktıyı yükle)

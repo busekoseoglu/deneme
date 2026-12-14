@@ -4,3 +4,12 @@ for bolum in sorted(set(eski_ayar) | set(yeni_ayar)):        # her config bölü
     if eski_ayar.get(bolum) != yeni_ayar.get(bolum):         # farklı olan bölüm
         print('FARKLI:', bolum)
 print('kontrol bitti')
+
+
+
+
+for gun in ['2026-12-21', '2026-12-22', '2026-12-23', '2026-12-24', '2026-12-25']:   # farklı çıkan günler
+    eski_cagri = eski[gun]['kitle']['calls_by_slot']
+    yeni_cagri = results[gun]['kitle']['calls_by_slot']
+    print(gun, 'çağrı aynı' if eski_cagri == yeni_cagri else 'ÇAĞRI FARKLI',
+          round(sum(eski_cagri.values())), round(sum(yeni_cagri.values())))

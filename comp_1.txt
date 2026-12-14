@@ -1,174 +1,51 @@
 # =============================================================================
-# MODEL-1 — BÜTÜN SİSTEM TEK KOMUTLA
+# MODEL-1 AYLIK AKIŞ — NOTEBOOK
 # =============================================================================
-#   python main.py 2026 12
+# main.py ile AYNI adımlar, hücre hücre: ara sonuçlara bakmak, ayar denemek için.
+# Bütün sistemi tek komutla çalıştırmak için:  python main.py 2026 12
 #
-# AKIŞ
-#   1) veri.veriyi_cek            → çağrı tahmini, AHT, vardiya tabloları, önceki ayın planı
-#   2) ayarlari_hazirla           → config dosyası + bu koşunun değişiklikleri (aşağıda)
-#   3) AHT yükle + veri kontrolü  → eksik kolon / gün varsa durur
-#   4) önceki ay bilgileri        → devrik hafta + ayın 1'inin gece sarkanı
-#   5) kayit.kayit_karari         → o ay için kayıt var mı? Girdiler (tablolar + ayarlar) son
-#                                   versiyonla aynıysa model ÇALIŞMAZ, o versiyon gösterilir
-#   6) aylik_cozum.ayi_coz        → ay haftalara bölünür, her hafta çözülür, yeni versiyon olarak
-#                                   saklanır (kayıt yoksa v1, girdi değiştiyse v(N+1))
-#   7) rapor                      → ekrana özet + Excel
+# Kod bu dosyada DEĞİL, modüllerde:
+#   veri.py          → veriyi_cek, veriyi_kontrol_et
+#   aylik_cozum.py   → onceki_ay_bilgileri, ayi_coz
+#   kayit.py         → girdi_izi, kayit_karari, sonucu_kaydet, sonucu_yukle, excel_adi
+#   saklama.py       → sonuçların yazılıp okunduğu yer (pickle) — kayit.py çağırır
+#   rapor.py         → ekrana_yazdir, excel_yaz
+#   main.py          → log_ayarla, ayarlari_hazirla (bu koşunun ayar değişiklikleri), ELLE_GECE_VARDIYALARI
 #
-# CANLIYA GEÇERKEN DEĞİŞEBİLECEK YERLER (başka dosyaya dokunmak gerekmez)
-#   saklama.py      → sonuçların nereye yazılıp okunduğu (şimdi pickle, canlıda veri tabanı olabilir)
-#   log_ayarla      → model mesajlarının nereye yazıldığı (şimdi ekran + loglar/ klasörü)
-#   veri.py         → tabloların nereden çekildiği
-#
-# DOSYALAR — 14 dosyanın HEPSİ aynı klasörde olmalı (biri eksikse ImportError)
-#   01 main.py                                  bütün akış (bu dosya)
-#   02 config_unified_v3_12.py                  bütün ayarlar
-#   03 veri.py                                  veri çekme + kontrol
-#   04 aylik_cozum.py                           aylık akış (haftalara böl, çöz)
-#   05 kayit.py                                 kayıt kararı: girdi izi, versiyon
-#   06 saklama.py                               sonuçları yazma / okuma (pickle)
-#   07 rapor.py                                 ekrana özet + Excel
-#   08 weekly_pipeline_unified_v3_12.py         haftalık model
-#   09 vardiya.py                               ┐
-#   10 veri_hazirlama.py                        │ haftalık modelin
-#   11 ihtiyac.py                               │ yardımcı dosyaları
-#   12 fazla_dagitim.py                         │
-#   13 ozet.py                                  ┘
-#   14 forecast_monthly_run_unified_v3_12.ipynb hücre hücre çalıştırmak için notebook (yalnız geliştirme)
+# Hücre hücre çalıştır (# %% [HÜCRE N] ile işaretli).
 # =============================================================================
 
-import copy                      # config kopyası
-import datetime as dt            # log dosyasının adındaki koşu zamanı
-import logging                   # model mesajları
-import os                        # log klasörü
-import sys                       # komut satırı argümanları
-
-import aylik_cozum
-import kayit
-import rapor
-import veri
-from config_unified_v3_12 import CONFIG_UNIFIED, kuyruklar
-from weekly_pipeline_unified_v3_12 import aht_tablosunu_yukle
 
 
-log = logging.getLogger(__name__)
 
 
-def log_ayarla(yil, ay, ekran_seviyesi=logging.INFO):
-    """Model mesajları ekrana VE loglar/ klasöründe bu koşunun dosyasına yazılır.
 
-    Ekran: yalnız mesaj (canlıda ekran_seviyesi=logging.WARNING → yalnız uyarı ve hata).
-    Dosya: her zaman bilgi + uyarı + hata, başında saat ve seviye.
-    Canlıda kendi log sisteminize bağlamak için YALNIZ bu fonksiyonu değiştirin.
-    Dönüş: log dosyasının yolu.
-    """
-    os.makedirs('loglar', exist_ok=True)
-    log_dosyasi = os.path.join('loglar', f"m1_{yil}_{ay:02d}_{dt.datetime.now():%Y%m%d_%H%M%S}.log")
-    ekran = logging.StreamHandler(sys.stdout)
-    ekran.setLevel(ekran_seviyesi)
-    ekran.setFormatter(logging.Formatter('%(message)s'))
-    dosya = logging.FileHandler(log_dosyasi, encoding='utf-8')
-    dosya.setLevel(logging.INFO)
-    dosya.setFormatter(logging.Formatter('%(asctime)s %(levelname)-7s %(message)s', '%Y-%m-%d %H:%M:%S'))
-    logging.basicConfig(level=logging.INFO, handlers=[ekran, dosya], force=True)
-    return log_dosyasi
+# %% [HÜCRE 6] — Çöz (girdiler son versiyonla aynıysa kayıtlı çıktıyı yükle)
+GIRDI_IZI, IZ_PARCALARI = kayit.girdi_izi(CONFIG, df_forecast, df_aht, vardiya_tablolari, df_onceki,
+                                          DEVRIK, GECE_VARDIYALARI)
+KARAR = kayit.kayit_karari(YIL, AY, GIRDI_IZI, IZ_PARCALARI)
+log.info(KARAR['mesaj'])
+if KARAR['karar'] == 'ayni':
+    kayitli = kayit.sonucu_yukle(YIL, AY, KARAR)
+else:
+    sonuc = aylik_cozum.ayi_coz(YIL, AY, df_forecast, vardiya_tablolari, config=CONFIG,
+                                kuyruk_listesi=KUYRUKLAR, onceki_ay_son_gun=ONCEKI_AY_SON_GUN,
+                                verbose=True, devrik=DEVRIK)
+    kayitli = kayit.sonucu_kaydet(sonuc, YIL, AY, KARAR, IZ_PARCALARI)
+results, results_ek = kayitli          # results: bu ayın günleri · results_ek: sonraki ayın yardımcı günleri
 
 
-def ayarlari_hazirla():
-    """Config dosyasının kopyası + BU KOŞUNUN değişiklikleri. Dosyanın kendisi değişmez.
-
-    Okuma sırası: seçili mod bloğu > gün tipi > kuyruk > genel (config dosyasının başındaki açıklama).
-    Her değişiklik girdi izini değiştirir → yeni versiyon.
-    """
-    config = copy.deepcopy(CONFIG_UNIFIED)
-
-    # ---- ÖLÇÜ MODU ----
-    # 'kap' → denge hedefi Kap ihtiyacı (saatte 15 çağrı) · 'erlang' → Erlang × (1 + erlang_buffer)
-    # config['kitle']['olcu'] = 'erlang'
-    # config['kitle']['erlang_modu']['erlang_buffer'] = 0.05      # 0 = saf Erlang
-
-    # ---- OPERASYON GİRİŞLERİ ----
-    # config['kitle']['part_time_count'] = 19
-    # config['kitle']['outsource']['kisi'] = {
-    #     'hafta_1': 345, 'hafta_2': 345, 'hafta_3': 340, 'hafta_4': 340, 'hafta_5': 340}
-    # config['kitle']['kadro_inhouse'] = {
-    #     'hafta_1': 412, 'hafta_2': 413, 'hafta_3': 414, 'hafta_4': 420, 'hafta_5': 428, 'default': 420}
-
-    # ---- ÇÖZÜCÜ ----
-    # config['kitle']['gap_rel'] = 0.001
-    # config['genel']['time_limit'] = 900
-    return config
 
 
-# Önceki ayın son akşamından ayın 1'ine sarkan OUTSOURCE gece vardiyaları.
-# df_onceki'de outsource yok → elle yazılır. Inhouse / PT YAZILMAZ (df_onceki'den otomatik gelir).
-# Yalnız gece yarısını aşan vardiyalar; satır: (başlangıç, bitiş, 'outsource', kişi)
-ELLE_GECE_VARDIYALARI = {
-    'kitle':    [],      # örn: ('19:00', '03:30', 'outsource', 14),
-    'kurumsal': [],
-    'gold':     [],
-    'yatirim':  [],
-}
 
 
-def devrik_metni(devrik):
-    """Excel koşu kartı için: 'kitle: 2026-12-02..2026-12-05 ← 2026-11-30 (412 kişi); …' ya da 'yok'"""
-    if not devrik:
-        return 'yok'
-    return '; '.join(f"{kuyruk}: {bilgi['gunler'][0]}..{bilgi['gunler'][-1]} ← {bilgi['kaynak_gun']} "
-                     f"({sum(bilgi['vardiya'].values())} kişi)" for kuyruk, bilgi in devrik.items())
-
-
-def calistir(yil, ay):
-    """Bütün akış. Dönüş: (bu ayın sonucu, yardımcı günlerin sonucu, Excel dosya adı)"""
-    # 0) log: ekrana + loglar/ klasörüne
-    log_dosyasi = log_ayarla(yil, ay)
-    log.info(f"log dosyası: {log_dosyasi}")
-
-    # 1) veri
-    df_forecast, df_aht, vardiya_tablolari, df_onceki = veri.veriyi_cek(yil, ay)
-
-    # 2) ayarlar
-    config = ayarlari_hazirla()
-    kuyruk_listesi = tuple(kuyruklar(config))
-
-    # 3) AHT yükle (alt kuyruk AHT tabloları config'e girer) + veri kontrolü
-    config['genel']['sub_queues'] = aht_tablosunu_yukle(df_aht, config=config)
-    veri.veriyi_kontrol_et(df_forecast, vardiya_tablolari, df_onceki, config, yil, ay)
-
-    # 4) önceki ayın devrik haftası + ayın 1'inin gece sarkanı
-    devrik, gece_vardiyalari, onceki_ay_son_gun = aylik_cozum.onceki_ay_bilgileri(
-        df_onceki, yil, ay, config, elle_gece_vardiyalari=ELLE_GECE_VARDIYALARI)
-
-    # 5) kayıt kararı: bu ay için kayıt var mı, girdiler son versiyonla aynı mı?
-    girdi_izi, iz_parcalari = kayit.girdi_izi(config, df_forecast, df_aht, vardiya_tablolari, df_onceki,
-                                              devrik, gece_vardiyalari)
-    karar = kayit.kayit_karari(yil, ay, girdi_izi, iz_parcalari)
-    log.info(karar['mesaj'])
-
-    # 6) girdiler aynıysa kayıtlı çıktıyı yükle; yoksa / değiştiyse çöz ve yeni versiyon olarak sakla
-    if karar['karar'] == 'ayni':
-        kayitli = kayit.sonucu_yukle(yil, ay, karar)
-    else:
-        sonuc = aylik_cozum.ayi_coz(yil, ay, df_forecast, vardiya_tablolari, config=config,
-                                    kuyruk_listesi=kuyruk_listesi, onceki_ay_son_gun=onceki_ay_son_gun,
-                                    verbose=True, devrik=devrik)
-        kayitli = kayit.sonucu_kaydet(sonuc, yil, ay, karar, iz_parcalari)
-    ayin_sonucu, yardimci_gunler = kayitli
-
-    # 7) rapor: her kuyruk ekrana, sonra Excel (yardımcı günler Excel'de görünür, ana kayıtta ayrı)
-    for kuyruk in kuyruk_listesi:
-        rapor.ekrana_yazdir(kuyruk, ayin_sonucu, yil, ay)
-    excel_dosyasi = kayit.excel_adi(yil, ay, karar)
-    rapor.excel_yaz({**ayin_sonucu, **yardimci_gunler}, yil, ay, config, kuyruk_listesi=kuyruk_listesi,
-                    dosya_adi=excel_dosyasi, df_forecast=df_forecast,
-                    kosu={'pickle': f"v{karar['versiyon']} · girdi izi {karar['iz']}",
-                          'tahmin_buffer': aylik_cozum.tahmin_tamponu_metni(config),
-                          'onceki_ay_son_gun': onceki_ay_son_gun is not None,
-                          'devrik': devrik_metni(devrik)})
-    return ayin_sonucu, yardimci_gunler, excel_dosyasi
-
-
-if __name__ == '__main__':
-    if len(sys.argv) != 3:
-        sys.exit("kullanım: python main.py <yıl> <ay>   (ör. python main.py 2026 12)")
-    calistir(int(sys.argv[1]), int(sys.argv[2]))
+# %% [HÜCRE 11] — Excel
+# Excel adı kayıtla AYNI versiyonu ve girdi izini taşır → hangi Excel hangi koşudan belli.
+# Yardımcı günler Excel'de görünür, Model-2'nin okuduğu kayıtta yok.
+EXCEL_DOSYASI = kayit.excel_adi(YIL, AY, KARAR)
+rapor.excel_yaz({**results, **results_ek}, YIL, AY, CONFIG, kuyruk_listesi=KUYRUKLAR,
+                dosya_adi=EXCEL_DOSYASI, df_forecast=df_forecast,
+                kosu={'pickle': f"v{KARAR['versiyon']} · girdi izi {KARAR['iz']}",
+                      'tahmin_buffer': aylik_cozum.tahmin_tamponu_metni(CONFIG),
+                      'onceki_ay_son_gun': ONCEKI_AY_SON_GUN is not None,
+                      'devrik': devrik_metni(DEVRIK)})

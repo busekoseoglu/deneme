@@ -1,165 +1,98 @@
 # =============================================================================
-# KAYIT — bir ayın çözümü daha önce yapıldı mı, girdiler aynı mı?
+# SAKLAMA — koşu sonuçlarının nereye, nasıl yazılıp okunduğu
 # =============================================================================
-# Girdi izini hesaplar ve modelin çalışıp çalışmayacağına karar verir. Sonucun NEREYE
-# yazıldığını bilmez: yazma / okuma saklama.py'de (canlıda değişecek tek dosya o).
+# Model-1'in depolamayı bilen TEK dosyası. Şimdilik çalışılan klasöre pickle yazar.
+# Canlıda veri tabanına geçilecekse YALNIZ bu dosya yeniden yazılır: aşağıdaki üç
+# fonksiyon aynı adla, aynı girdi ve dönüşle kalırsa başka hiçbir dosyaya dokunulmaz.
 #
-# KARAR (kayit_karari)
-#   o ay için kayıt yok                     → 'yeni'     model çalışır, v1 saklanır
-#   son versiyonun girdi izi aynı           → 'ayni'     model ÇALIŞMAZ, son versiyon gösterilir
-#   son versiyonun girdi izi farklı         → 'degisti'  model çalışır, v(N+1) saklanır
+#   son_kaydi_getir(yil, ay)                       → o ayın son versiyonu ya da None
+#   kaydi_yaz(yil, ay, versiyon, iz, parcalar,
+#             ayin_gunleri, yardimci_gunler)       → yeni versiyonu yazar
+#   kaydi_oku(yil, ay, versiyon)                   → (ayin_gunleri, yardimci_gunler)
 #
-# GİRDİ İZİ = dört girdi tablosu (içerik) + config'in her bölümü + önceki ay devrik hafta
-#             + önceki ayın gece sarkanı. Model KODU ize girmez (canlıda kod sabit).
+# Bir versiyonun dosyaları (çalışılan klasörde):
+#   m1_<yıl>_<ay>_v<N>_<girdi izi>.pkl        bu ayın günleri (Model-2 bunu okur)
+#   m1_<yıl>_<ay>_v<N>_<girdi izi>_ek.pkl     sonraki ayın yardımcı günleri
+#   m1_<yıl>_<ay>_v<N>_<girdi izi>_iz.json    girdi izinin parçaları (neyin değiştiğini göstermek için)
+#
+# CANLI İÇİN NOT: aynı ay aynı anda iki kez çalıştırılırsa ikisi de aynı versiyon numarasını
+# alabilir. Veri tabanında (yıl, ay, versiyon) tekil tutulmalı.
 # =============================================================================
 
-import hashlib                   # kısa iz kodu üretmek için
+import json                      # iz parçalarını yan dosyaya yazmak için
+import logging                   # mesajları log'a yazmak için
+import os                        # klasördeki dosyaları listelemek, dosya var mı bakmak için
+import pickle                    # sonucu dosyaya yazmak / okumak için
+import re                        # dosya adından yıl, ay, versiyon, iz çıkarmak için
 
-import saklama
-from config_unified_v3_12 import kuyruklar
+log = logging.getLogger(__name__)
+
+# Kayıt dosyasının adı: m1_2026_12_v2_a3f9c1b2d4.pkl  (_ek.pkl ve _iz.json bu desene uymaz)
+KAYIT_ADI = re.compile(r"^m1_(\d{4})_(\d{2})_v(\d+)_([0-9a-f]+)\.pkl$")
 
 
-# İz parçalarının ekranda görünen Türkçe adları (değişeni göstermek için)
-PARCA_ADLARI = {'tahmin': 'çağrı tahmini', 'aht': 'AHT', 'vardiya': 'vardiya tabloları',
-                'onceki_ay_tablosu': 'önceki ay tablosu', 'devrik_hafta': 'devrik hafta',
-                'gece_sarkani': 'gece sarkanı'}
+def _dosya_adi(yil, ay, versiyon, iz):
+    """m1_<yıl>_<ay>_v<N>_<girdi izi>.pkl"""
+    return f"m1_{yil}_{ay:02d}_v{versiyon}_{iz}.pkl"
 
 
-# =============================================================================
-# İZ ÜRETME
-# =============================================================================
+def _versiyonlar(yil, ay):
+    """Çalışılan klasördeki o ayın kayıtları → [(versiyon, iz, dosya adı), ...] versiyona göre sıralı"""
+    versiyonlar = []
+    for dosya_adi in os.listdir('.'):
+        eslesme = KAYIT_ADI.match(dosya_adi)
+        # Başka ayın ya da yılın kaydı atlanır
+        if eslesme and int(eslesme.group(1)) == yil and int(eslesme.group(2)) == ay:
+            versiyonlar.append((int(eslesme.group(3)), eslesme.group(4), dosya_adi))
+    return sorted(versiyonlar)
 
-def ayar_izi(deger):
-    """Sözlük / liste / demeti anahtar tipinden bağımsız, sıralı ve kararlı bir metne çevirir.
 
-    Aynı ayarlar her zaman aynı metni verir → girdi izi de aynı olur.
+def son_kaydi_getir(yil, ay):
+    """O ayın son versiyonu: {'versiyon': N, 'iz': girdi izi, 'parcalar': {parça: iz} ya da None}.
+
+    O ay için hiç kayıt yoksa None. 'parcalar' None ise neyin değiştiği söylenemez (iz dosyası yok).
     """
-    if isinstance(deger, dict):
-        # Anahtarlar metin olarak sıralanır (sayı ve metin anahtarlar karışık olabilir)
-        return "{" + ",".join(f"{anahtar!s}:{ayar_izi(icerik)}"
-                              for anahtar, icerik in sorted(deger.items(), key=lambda cift: str(cift[0]))) + "}"
-    if isinstance(deger, (list, tuple, set)):
-        elemanlar = [ayar_izi(eleman) for eleman in deger]
-        # Kümenin sırası belli değil → sıralanır; liste ve demetin sırası korunur
-        return "[" + ",".join(sorted(elemanlar) if isinstance(deger, set) else elemanlar) + "]"
-    return repr(deger)
-
-
-def kisa_iz(metin):
-    """Metnin 10 karakterlik özeti"""
-    return hashlib.md5(metin.encode()).hexdigest()[:10]
-
-
-def tablo_izi(tablo, kolonlar):
-    """Tablonun YALNIZ verilen kolonlarının içerik izi. Satır sırasından bağımsız.
-
-    Modelin okumadığı kolon değişirse iz değişmez (boşuna yeniden çalışmasın).
-    Sayılar 6 basamağa yuvarlanır (42.7 ile 42.70000001 aynı sayılır). Tablo yoksa 'yok'.
-    """
-    if tablo is None:
-        return 'yok'
-    kullanilan_kolonlar = [kolon for kolon in kolonlar if kolon in tablo.columns]
-    satirlar = tablo[kullanilan_kolonlar].to_csv(index=False, float_format='%.6f').splitlines()
-    return kisa_iz("\n".join(sorted(satirlar)))      # sıralı satırlar → satır sırası önemsiz
-
-
-def girdi_izi(config, df_forecast, df_aht, vardiya_tablolari, df_onceki, devrik, gece_vardiyalari):
-    """Bir koşunun bütün girdilerinin izi. Dönüş: (iz, parçalar)
-
-    parçalar = {parça adı: kısa iz}. İz bunların birleşimidir; parçalar yan dosyaya yazılır,
-    böylece girdi değişince hangisinin değiştiği söylenebilir.
-    """
-    forecast_kolonlari = config['genel']['forecast_cols']
-    # Tahmin tablosundan modelin okuduğu kolonlar: tarih kolonları + her '..._nof_call' kolonu
-    # (kuyruk ve alt kuyruk çağrıları) + config'te adı farklı yazılmış kuyruk çağrı kolonları
-    tahmin_kolonlari = [forecast_kolonlari['datetime'], forecast_kolonlari['date']]
-    if df_forecast is not None:
-        tahmin_kolonlari += [kolon for kolon in df_forecast.columns if str(kolon).lower().endswith('nof_call')]
-    tahmin_kolonlari += [config[kuyruk]['forecast_col'] for kuyruk in kuyruklar(config)
-                         if 'forecast_col' in config[kuyruk]]
-    vardiya_kolonlari = list(config['genel']['shift_columns'].values()) + ['available_days']
-
-    parcalar = {
-        'tahmin': tablo_izi(df_forecast, tahmin_kolonlari),
-        'aht': tablo_izi(df_aht, ['line_based_main_group', 'sub_queue', 'saat', 'weighted_avg_aht']),
-        'vardiya': kisa_iz("|".join(f"{kuyruk}:{tablo_izi(tablo, vardiya_kolonlari)}"
-                                    for kuyruk, tablo in sorted(vardiya_tablolari.items()))),
-        'onceki_ay_tablosu': tablo_izi(df_onceki, ['working_date', 'line_based_main_group', 'vardiya',
-                                                   'kismi_flg', 'kisi_sayisi']),
-        'devrik_hafta': kisa_iz(ayar_izi(devrik or {})),
-        'gece_sarkani': kisa_iz(ayar_izi(gece_vardiyalari)),
-    }
-    # Config her bölümüyle ayrı parça: 'ayar:kitle' değiştiyse kitle ayarı değişmiştir.
-    # 'sub_queues' (AHT'den doldurulur) hariç: AHT zaten kendi parçasında.
-    for bolum, ayarlar in config.items():
-        if bolum == 'genel':
-            ayarlar = {anahtar: deger for anahtar, deger in ayarlar.items() if anahtar != 'sub_queues'}
-        parcalar[f"ayar:{bolum}"] = kisa_iz(ayar_izi(ayarlar))
-    iz = kisa_iz("|".join(f"{ad}={parcalar[ad]}" for ad in sorted(parcalar)))
-    return iz, parcalar
-
-
-# =============================================================================
-# KARAR
-# =============================================================================
-
-def kayit_karari(yil, ay, iz, parcalar):
-    """Bu ay için model çalışsın mı, çalışmasın mı?
-
-    Dönüş: {'karar': 'yeni' | 'ayni' | 'degisti', 'versiyon': N, 'iz': girdi izi, 'mesaj': ekran metni}
-    'ayni' → N kayıtlı versiyon, okunacak. 'yeni' / 'degisti' → N yeni versiyon, model çalışacak.
-    """
-    ay_metni = f"{yil}-{ay:02d}"
-    son_kayit = saklama.son_kaydi_getir(yil, ay)
-    # Bu ay için hiç kayıt yok → ilk koşu
-    if son_kayit is None:
-        return {'karar': 'yeni', 'versiyon': 1, 'iz': iz,
-                'mesaj': f"▶ {ay_metni}: kayıt yok → model çalışacak (v1)"}
-    son_versiyon = son_kayit['versiyon']
-    # Son versiyon bu girdilerle çalışmış → modeli tekrar çalıştırma, o çıktıyı göster
-    if son_kayit['iz'] == iz:
-        return {'karar': 'ayni', 'versiyon': son_versiyon, 'iz': iz,
-                'mesaj': f"▶ {ay_metni}: girdiler v{son_versiyon} ile aynı → model çalışmayacak, "
-                         f"v{son_versiyon} gösteriliyor"}
-    # Girdiler değişmiş → yeni versiyon; eski versiyonlar silinmez
-    degisenler = degisen_girdiler(son_kayit['parcalar'], parcalar)
-    degisen_metni = ', '.join(degisenler) if degisenler is not None else 'bilinmiyor (iz parçaları yok)'
-    return {'karar': 'degisti', 'versiyon': son_versiyon + 1, 'iz': iz,
-            'mesaj': f"▶ {ay_metni}: girdiler v{son_versiyon}'den farklı [{degisen_metni}] "
-                     f"→ model çalışacak (v{son_versiyon + 1})"}
-
-
-def degisen_girdiler(eski_parcalar, parcalar):
-    """Kayıtlı versiyonla karşılaştırıp değişen parçaların adları. Eski parçalar yoksa None (bilinmiyor)"""
-    if eski_parcalar is None:
+    versiyonlar = _versiyonlar(yil, ay)
+    # Bu ay için hiç kayıt yok
+    if not versiyonlar:
         return None
-    degisenler = [ad for ad in sorted(set(parcalar) | set(eski_parcalar)) if parcalar.get(ad) != eski_parcalar.get(ad)]
-    # 'ayar:kitle' → 'kitle ayarları', diğerleri Türkçe adıyla
-    return [f"{ad[5:]} ayarları" if ad.startswith('ayar:') else PARCA_ADLARI.get(ad, ad) for ad in degisenler]
+    versiyon, iz, dosya_adi = versiyonlar[-1]
+    iz_dosyasi = dosya_adi.replace('.pkl', '_iz.json')
+    parcalar = None
+    # İz dosyası varsa parçalar okunur (eski kayıtlarda olmayabilir)
+    if os.path.exists(iz_dosyasi):
+        with open(iz_dosyasi) as dosya:
+            parcalar = json.load(dosya)
+    return {'versiyon': versiyon, 'iz': iz, 'parcalar': parcalar}
 
 
-# =============================================================================
-# KAYDET / YÜKLE  (nereye yazılacağı saklama.py'de)
-# =============================================================================
+def kaydi_yaz(yil, ay, versiyon, iz, parcalar, ayin_gunleri, yardimci_gunler):
+    """Yeni versiyonu üç dosyaya yazar: bu ayın günleri, yardımcı günler, iz parçaları."""
+    dosya_adi = _dosya_adi(yil, ay, versiyon, iz)
+    ek_dosya = dosya_adi.replace('.pkl', '_ek.pkl')
+    with open(dosya_adi, 'wb') as dosya:
+        pickle.dump(ayin_gunleri, dosya)
+    with open(ek_dosya, 'wb') as dosya:
+        pickle.dump(yardimci_gunler, dosya)
+    with open(dosya_adi.replace('.pkl', '_iz.json'), 'w') as dosya:
+        json.dump(parcalar, dosya, indent=1, sort_keys=True)
+    log.info(f"\nKaydedildi: {dosya_adi} ({len(ayin_gunleri)} gün) + {ek_dosya} ({len(yardimci_gunler)} yardımcı gün)")
 
-def sonucu_kaydet(sonuc, yil, ay, karar, parcalar):
-    """Sonucu bu ayın günleri ve sonraki ayın yardımcı günleri diye ayırıp yeni versiyon olarak saklar.
 
-    Model-2 ana kayıttaki her günü plan günü sayar; yardımcı günler o yüzden ayrı.
-    Dönüş: (bu ayın sonucu, yardımcı günlerin sonucu)
-    """
-    ay_metni = f"{yil}-{ay:02d}"
-    yardimci_gunler = {gun: deger for gun, deger in sonuc.items() if not gun.startswith(ay_metni)}
-    ayin_gunleri = {gun: deger for gun, deger in sonuc.items() if gun.startswith(ay_metni)}
-    saklama.kaydi_yaz(yil, ay, karar['versiyon'], karar['iz'], parcalar, ayin_gunleri, yardimci_gunler)
+def kaydi_oku(yil, ay, versiyon):
+    """Kayıtlı versiyonu okur → (bu ayın günleri, yardımcı günler). Versiyon yoksa hata verir."""
+    dosyalar = [dosya_adi for numara, _, dosya_adi in _versiyonlar(yil, ay) if numara == versiyon]
+    # İstenen versiyon klasörde yok
+    if not dosyalar:
+        raise FileNotFoundError(f"{yil}-{ay:02d} v{versiyon} kaydı bulunamadı")
+    dosya_adi = dosyalar[0]
+    with open(dosya_adi, 'rb') as dosya:
+        ayin_gunleri = pickle.load(dosya)
+    ek_dosya = dosya_adi.replace('.pkl', '_ek.pkl')
+    yardimci_gunler = {}
+    # Yardımcı günler ayrı dosyada (yoksa boş)
+    if os.path.exists(ek_dosya):
+        with open(ek_dosya, 'rb') as dosya:
+            yardimci_gunler = pickle.load(dosya)
+    log.info(f"Dosyadan yüklendi: {len(ayin_gunleri)} gün ({dosya_adi}) + {len(yardimci_gunler)} yardımcı gün")
     return ayin_gunleri, yardimci_gunler
-
-
-def sonucu_yukle(yil, ay, karar):
-    """Kararın gösterdiği kayıtlı versiyonu getirir → (bu ayın sonucu, yardımcı günlerin sonucu)"""
-    return saklama.kaydi_oku(yil, ay, karar['versiyon'])
-
-
-def excel_adi(yil, ay, karar):
-    """Excel adı kayıtla aynı versiyonu ve izi taşır: vardiya_plani_<yıl>_<ay>_v<N>_<girdi izi>.xlsx"""
-    return f"vardiya_plani_{yil}_{ay:02d}_v{karar['versiyon']}_{karar['iz']}.xlsx"

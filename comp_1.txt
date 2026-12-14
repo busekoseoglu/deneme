@@ -1,73 +1,15 @@
-# =============================================================================
-# MODEL-1 AYLIK AKIŞ — NOTEBOOK
-# =============================================================================
-# main.py ile AYNI adımlar, hücre hücre: ara sonuçlara bakmak, ayar denemek için.
-# Bütün sistemi tek komutla çalıştırmak için:  python main.py 2026 12
-#
-# Kod bu dosyada DEĞİL, modüllerde:
-#   veri.py          → veriyi_cek, veriyi_kontrol_et
-#   aylik_cozum.py   → onceki_ay_bilgileri, ayi_coz
-#   kayit.py         → girdi_izi, kayit_karari, sonucu_kaydet, sonucu_yukle, excel_adi
-#   saklama.py       → sonuçların yazılıp okunduğu yer (pickle) — kayit.py çağırır
-#   rapor.py         → ekrana_yazdir, excel_yaz
-#   main.py          → log_ayarla, ayarlari_hazirla (bu koşunun ayar değişiklikleri), ELLE_GECE_VARDIYALARI
-#
-# Hücre hücre çalıştır (# %% [HÜCRE N] ile işaretli).
-# =============================================================================
+import pickle
+ESKI_PKL = 'm1_2026_12_....pkl'          # eski dosyanın adı
+with open(ESKI_PKL, 'rb') as dosya:
+    eski = pickle.load(dosya)
 
-
-
-
-# %% [HÜCRE 1] — Importlar + ay + log
-import logging
-
-import aylik_cozum
-import kayit
-import rapor
-import veri
-from main import log_ayarla, ayarlari_hazirla, ELLE_GECE_VARDIYALARI, devrik_metni
-from config_unified_v3_12 import kuyruklar
-from weekly_pipeline_unified_v3_12 import aht_tablosunu_yukle
-
-YIL = 2026
-AY = 12
-
-# Model mesajları notebook'a VE loglar/ klasöründe bu koşunun dosyasına yazılır (main.py ile aynı)
-LOG_DOSYASI = log_ayarla(YIL, AY)
-log = logging.getLogger('notebook')
-log.info(f"log dosyası: {LOG_DOSYASI}")
-
-
-
-
-
-
-# %% [HÜCRE 6] — Çöz (girdiler son versiyonla aynıysa kayıtlı çıktıyı yükle)
-GIRDI_IZI, IZ_PARCALARI = kayit.girdi_izi(CONFIG, df_forecast, df_aht, vardiya_tablolari, df_onceki,
-                                          DEVRIK, GECE_VARDIYALARI)
-KARAR = kayit.kayit_karari(YIL, AY, GIRDI_IZI, IZ_PARCALARI)
-log.info(KARAR['mesaj'])
-if KARAR['karar'] == 'ayni':
-    kayitli = kayit.sonucu_yukle(YIL, AY, KARAR)
-else:
-    sonuc = aylik_cozum.ayi_coz(YIL, AY, df_forecast, vardiya_tablolari, config=CONFIG,
-                                kuyruk_listesi=KUYRUKLAR, onceki_ay_son_gun=ONCEKI_AY_SON_GUN,
-                                verbose=True, devrik=DEVRIK)
-    kayitli = kayit.sonucu_kaydet(sonuc, YIL, AY, KARAR, IZ_PARCALARI)
-results, results_ek = kayitli          # results: bu ayın günleri · results_ek: sonraki ayın yardımcı günleri
-
-
-
-
-
-
-# %% [HÜCRE 11] — Excel
-# Excel adı kayıtla AYNI versiyonu ve girdi izini taşır → hangi Excel hangi koşudan belli.
-# Yardımcı günler Excel'de görünür, Model-2'nin okuduğu kayıtta yok.
-EXCEL_DOSYASI = kayit.excel_adi(YIL, AY, KARAR)
-rapor.excel_yaz({**results, **results_ek}, YIL, AY, CONFIG, kuyruk_listesi=KUYRUKLAR,
-                dosya_adi=EXCEL_DOSYASI, df_forecast=df_forecast,
-                kosu={'pickle': f"v{KARAR['versiyon']} · girdi izi {KARAR['iz']}",
-                      'tahmin_buffer': aylik_cozum.tahmin_tamponu_metni(CONFIG),
-                      'onceki_ay_son_gun': ONCEKI_AY_SON_GUN is not None,
-                      'devrik': devrik_metni(DEVRIK)})
+ortak_gunler = sorted(set(eski) & set(results))
+print(f"eski {len(eski)} gün · yeni {len(results)} gün · ortak {len(ortak_gunler)}")
+farklar = []
+for gun in ortak_gunler:                          # her gün
+    for kuyruk in results[gun]:                   # her kuyruk
+        eski_atama = eski[gun].get(kuyruk, {}).get('mip_info', {}).get('assignments')
+        yeni_atama = results[gun][kuyruk]['mip_info']['assignments']
+        if eski_atama != yeni_atama:              # vardiya atamaları farklıysa
+            farklar.append((gun, kuyruk))
+print('ATAMALAR AYNI' if not farklar else f"{len(farklar)} gün-kuyruk farklı: {farklar[:10]}")

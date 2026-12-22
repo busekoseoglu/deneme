@@ -1,357 +1,397 @@
-            # ---- 2026-12-22 ----
-            'devrik': True,                     # True → ay Salı-Cuma başlıyorsa önceki ayın son günlerinde çalışan PT'ler
-                                                # ilk hafta aynı vardiyada kalır, takvim haftasında hafta içi tam 3 gün
-                                                # (hafta_ici_ayni_vardiya da açık olmalı). False → ilk hafta PT serbest
+# =============================================================================
+# SAKLAMA — koşu sonuçlarının nereye, nasıl yazılıp okunduğu
+# =============================================================================
+# Model-1'in depolamayı bilen TEK dosyası. Şimdilik çalışılan klasöre pickle yazar.
+# Canlıda veri tabanına geçilecekse YALNIZ bu dosya yeniden yazılır: aşağıdaki beş
+# fonksiyon aynı adla, aynı girdi ve dönüşle kalırsa başka hiçbir dosyaya dokunulmaz.
+#
+#   son_kaydi_getir(yil, ay)                       → o ayın son versiyonu ya da None
+#   iz_ile_kaydi_getir(yil, ay, iz)                → bu girdi iziyle çalışmış en yeni versiyon ya da None
+#   yeni_versiyon_no(yil, ay)                      → o ay için verilecek yeni versiyon numarası
+#   kaydi_yaz(yil, ay, versiyon, iz, parcalar,
+#             ayin_gunleri, yardimci_gunler)       → yeni versiyonu yazar
+#   kaydi_oku(yil, ay, versiyon)                   → (ayin_gunleri, yardimci_gunler)
+#
+# Bir versiyonun dosyaları (çalışılan klasörde):
+#   m1_<yıl>_<ay>_v<N>_<girdi izi>.pkl        bu ayın günleri (Model-2 bunu okur)
+#   m1_<yıl>_<ay>_v<N>_<girdi izi>_ek.pkl     sonraki ayın yardımcı günleri
+#   m1_<yıl>_<ay>_v<N>_<girdi izi>_iz.json    girdi izinin parçaları (neyin değiştiğini göstermek için)
+#   m1_versiyon_sayaci.json                   her ay için verilmiş en büyük versiyon {"2026-12": 3}
+#
+# CANLI İÇİN NOT
+#   - Versiyon numarası bir kez verildi mi bir daha verilmez: versiyon silinse bile numara geri
+#     gelmez (sayaç dosyası bunun için). Veri tabanında artan sayaç / sequence ile karşılanır;
+#     (yıl, ay, versiyon) tekil tutulmalı.
+#   - Aynı ay aynı anda iki kez çalıştırılmamalı (ikisi de aynı numarayı alabilir).
+# =============================================================================
+
+import json                      # iz parçalarını yan dosyaya yazmak için
+import logging                   # mesajları log'a yazmak için
+import os                        # klasördeki dosyaları listelemek, dosya var mı bakmak için
+import pickle                    # sonucu dosyaya yazmak / okumak için
+import re                        # dosya adından yıl, ay, versiyon, iz çıkarmak için
+
+log = logging.getLogger(__name__)
+
+# Kayıt dosyasının adı: m1_2026_12_v2_a3f9c1b2d4.pkl  (_ek.pkl ve _iz.json bu desene uymaz)
+KAYIT_ADI = re.compile(r"^m1_(\d{4})_(\d{2})_v(\d+)_([0-9a-f]+)\.pkl$")
+# Her ay için verilmiş en büyük versiyon numarası (silinen versiyonun numarası tekrar verilmesin)
+VERSIYON_SAYACI = 'm1_versiyon_sayaci.json'
 
 
+def _dosya_adi(yil, ay, versiyon, iz):
+    """m1_<yıl>_<ay>_v<N>_<girdi izi>.pkl"""
+    return f"m1_{yil}_{ay:02d}_v{versiyon}_{iz}.pkl"
 
 
-def onceki_ay_planini_oku(df_onceki, kaynak_gun, config, kuyruk_listesi):
-    """Önceki ayın Model-2 planından bir günün çalışan satırları.
+def _versiyonlar(yil, ay):
+    """Çalışılan klasördeki o ayın kayıtları → [(versiyon, iz, dosya adı), ...] versiyona göre sıralı"""
+    versiyonlar = []
+    for dosya_adi in os.listdir('.'):
+        eslesme = KAYIT_ADI.match(dosya_adi)
+        # Başka ayın ya da yılın kaydı atlanır
+        if eslesme and int(eslesme.group(1)) == yil and int(eslesme.group(2)) == ay:
+            versiyonlar.append((int(eslesme.group(3)), eslesme.group(4), dosya_adi))
+    return sorted(versiyonlar)
 
-    df_onceki kolonları: working_date · line_based_main_group · vardiya · kismi_flg · kisi_sayisi
-                         (+ isteğe bağlı outsource_flg; yoksa hiçbir satır outsource sayılmaz)
-    Dönen tabloya dört kolon eklenir:
-      model_kuyrugu          → modeldeki kuyruk adı ('gold' …)
-      model_vardiya_saatleri → ('08:00', '17:00'); saat olmayan değerler (off/izin) atılır
-      model_kisi             → kişi sayısı
-      model_sirket           → 'outsource' (outsource_flg 1) / 'part_time' (kismi_flg 1) / 'inhouse'
+
+def _kayit_bilgisi(versiyon, iz, dosya_adi):
+    """Bir versiyonun özeti: {'versiyon': N, 'iz': girdi izi, 'parcalar': {parça: iz} ya da None}"""
+    iz_dosyasi = dosya_adi.replace('.pkl', '_iz.json')
+    parcalar = None
+    # İz dosyası varsa parçalar okunur (eski kayıtlarda olmayabilir)
+    if os.path.exists(iz_dosyasi):
+        with open(iz_dosyasi) as dosya:
+            parcalar = json.load(dosya)
+    return {'versiyon': versiyon, 'iz': iz, 'parcalar': parcalar}
+
+
+def son_kaydi_getir(yil, ay):
+    """O ayın son versiyonu: {'versiyon': N, 'iz': girdi izi, 'parcalar': {parça: iz} ya da None}.
+
+    O ay için hiç kayıt yoksa None. 'parcalar' None ise neyin değiştiği söylenemez (iz dosyası yok).
     """
-    tablo = df_onceki.copy()
-    # Kolon adları büyük/küçük harf ve boşluk farkı olmadan bulunur
-    kucuk_harfli_ad = {kolon.strip().lower(): kolon for kolon in tablo.columns}
-    for gereken in ('working_date', 'line_based_main_group', 'vardiya', 'kismi_flg', 'kisi_sayisi'):
-        if gereken not in kucuk_harfli_ad:
-            raise ValueError(f"df_onceki'de '{gereken}' kolonu yok (var: {list(tablo.columns)})")
-    tablo = tablo.rename(columns={asil_ad: kucuk_ad for kucuk_ad, asil_ad in kucuk_harfli_ad.items()})
-    # Yalnız istenen gün
-    tablo['working_date'] = pd.to_datetime(tablo['working_date'], errors='coerce').dt.strftime('%Y-%m-%d')
-    tablo = tablo[tablo['working_date'] == kaynak_gun].copy()
-    # Grup adı → kuyruk ('gold_cagrilar' → 'gold'; kuyruk adının kendisi de kabul edilir)
-    grup_adindan_kuyruga = {}
-    for kuyruk in kuyruk_listesi:
-        grup_adindan_kuyruga[str(config[kuyruk].get('actual_name', kuyruk)).lower()] = kuyruk
-        grup_adindan_kuyruga[kuyruk.lower()] = kuyruk
-    tablo['model_kuyrugu'] = (tablo['line_based_main_group'].astype(str).str.strip().str.lower()
-                              .map(grup_adindan_kuyruga))
-
-    def vardiya_saatleri(vardiya_metni):
-        """'08:00-17:00' → ('08:00', '17:00'); saat değilse (off / izin) None. 24 → 00."""
-        eslesme = re.fullmatch(r'\s*(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})\s*', str(vardiya_metni))
-        if not eslesme:
-            return None
-        bas_saat, bas_dakika, bit_saat, bit_dakika = (int(deger) for deger in eslesme.groups())
-        return (f"{bas_saat % 24:02d}:{bas_dakika:02d}", f"{bit_saat % 24:02d}:{bit_dakika:02d}")
-
-    tablo['model_vardiya_saatleri'] = tablo['vardiya'].map(vardiya_saatleri)
-    tablo['model_kisi'] = pd.to_numeric(tablo['kisi_sayisi'], errors='coerce').fillna(0).astype(int)
-    # Şirket: outsource_flg 1 → outsource; değilse kismi_flg 1 → part_time; ikisi de değilse inhouse.
-    # outsource_flg kolonu henüz gelmiyorsa bütün satırlar outsource değil sayılır (bugünkü davranış).
-    part_time_mi = pd.to_numeric(tablo['kismi_flg'], errors='coerce').fillna(0) == 1
-    if 'outsource_flg' in tablo.columns:
-        outsource_mu = pd.to_numeric(tablo['outsource_flg'], errors='coerce').fillna(0) == 1
-    else:
-        outsource_mu = pd.Series(False, index=tablo.index)
-    tablo['model_sirket'] = 'inhouse'
-    tablo.loc[part_time_mi, 'model_sirket'] = 'part_time'
-    tablo.loc[outsource_mu, 'model_sirket'] = 'outsource'
-    # Kuyruğu tanınan, saati olan ve kişisi olan satırlar kalır
-    return tablo[tablo['model_kuyrugu'].notna() & tablo['model_vardiya_saatleri'].notna()
-                 & (tablo['model_kisi'] > 0)]
-
-
-def devrik_dagilimi(df_onceki, yil, ay, config=CONFIG_UNIFIED, kuyruk_listesi=('kitle', 'kurumsal', 'gold'),
-                    verbose=True):
-    """Devrik hafta girdisi: önceki ayın SON günü çalışan inhouse kişilerin vardiya dağılımı
-    + aynı takvim haftasının önceki aya düşen hafta içi günlerinde çalışan PT'ler.
-
-    Yalnız ayın 1'i Salı-Cuma ise üretilir (Pazartesi → devralınacak hafta yok,
-    Cumartesi/Pazar → hafta sonu takım sürekliliği sorunu değil). Devrik günler =
-    ayın 1'i .. ilk Cuma. Kaynak = önceki ayın son günü (ör. 30 Eylül).
-    Inhouse yalnız inhouse satırlarından (PT ve outsource sayılmaz).
-    PT (2026-12-22): haftanın Pazartesi'sinden önceki ayın son gününe kadar her PT vardiyası için
-    en yüksek günlük kişi ve toplam kişi-gün → kural_part_time bu PT'leri aynı vardiyada tutar ve
-    takvim haftasında hafta içi gün sayısını tamamlar.
-
-    Dönüş: {kuyruk: {'gunler', 'kaynak_gun', 'vardiya': {(başlangıç, bitiş): kişi},
-                     'pt': {(başlangıç, bitiş): {'en_cok_gunluk': kişi, 'kisi_gun': kişi-gün}},
-                     'pt_gunler': [önceki ayın okunan günleri]}} ya da None
-    """
-    ayin_ilk_gunu = dt.date(yil, ay, 1)
-    # Ayın 1'i Salı-Cuma değilse devrik hafta yok
-    if ayin_ilk_gunu.weekday() not in (1, 2, 3, 4):
-        if verbose:
-            log.info(f"▶ Devrik hafta YOK: ayın 1'i {GUN_ADLARI[ayin_ilk_gunu.weekday()]} → tahmine göre planlanır")
+    versiyonlar = _versiyonlar(yil, ay)
+    # Bu ay için hiç kayıt yok
+    if not versiyonlar:
         return None
-    # Devrik günler: ayın 1'inden ilk Cuma'ya kadar
-    devrik_gunleri = [(ayin_ilk_gunu + dt.timedelta(days=fark)).isoformat()
-                      for fark in range(5 - ayin_ilk_gunu.weekday())]
-    kaynak_gun = (ayin_ilk_gunu - dt.timedelta(days=1)).isoformat()
-    if df_onceki is None or len(df_onceki) == 0:
-        log.warning(f"⚠ Devrik hafta ({devrik_gunleri[0]}..{devrik_gunleri[-1]}) ama df_onceki YOK → tahmine göre planlanır")
+    return _kayit_bilgisi(*versiyonlar[-1])
+
+
+def iz_ile_kaydi_getir(yil, ay, iz):
+    """O ayın bu girdi iziyle çalışmış EN YENİ versiyonu (son_kaydi_getir ile aynı biçim). Yoksa None.
+
+    Bütün versiyonlara bakılır: girdiler v1'e geri döndüyse model çalışmaz, v1 gösterilir.
+    """
+    ayni_izli_versiyonlar = [kayit for kayit in _versiyonlar(yil, ay) if kayit[1] == iz]
+    # Bu girdilerle hiç çalışılmamış
+    if not ayni_izli_versiyonlar:
         return None
-
-    calisanlar = onceki_ay_planini_oku(df_onceki, kaynak_gun, config, kuyruk_listesi)
-    calisanlar = calisanlar[calisanlar['model_sirket'] == 'inhouse']   # PT ve outsource sayılmaz
-    # PT: takvim haftasının önceki aya düşen hafta içi günleri (Pazartesi .. önceki ayın son günü)
-    haftanin_pazartesisi = ayin_ilk_gunu - dt.timedelta(days=ayin_ilk_gunu.weekday())
-    pt_gunleri = [(haftanin_pazartesisi + dt.timedelta(days=fark)).isoformat()
-                  for fark in range(ayin_ilk_gunu.weekday())]
-    pt_calisanlar = pd.concat([onceki_ay_planini_oku(df_onceki, gun, config, kuyruk_listesi)
-                               for gun in pt_gunleri])
-    pt_calisanlar = pt_calisanlar[pt_calisanlar['model_sirket'] == 'part_time']
-    devrik = {}
-    for kuyruk in kuyruk_listesi:
-        kuyrugun_calisanlari = calisanlar[calisanlar['model_kuyrugu'] == kuyruk]
-        kuyrugun_pt_calisanlari = pt_calisanlar[pt_calisanlar['model_kuyrugu'] == kuyruk]
-        # Inhouse da PT de yoksa bu kuyrukta devralınacak bir şey yok
-        if len(kuyrugun_calisanlari) == 0 and len(kuyrugun_pt_calisanlari) == 0:
-            if verbose:
-                log.warning(f"  ⚠ devrik {kuyruk}: {kaynak_gun} için çalışan agent yok → {kuyruk} tahmine göre")
-            continue
-        # Aynı saatli vardiyaların kişileri toplanır: {(başlangıç, bitiş): kişi}
-        vardiya_kisileri = (kuyrugun_calisanlari.groupby('model_vardiya_saatleri')['model_kisi']
-                            .sum().astype(int).to_dict())
-        # PT: her vardiyanın günlük kişileri → en yüksek gün ve toplam kişi-gün
-        pt_gunluk = kuyrugun_pt_calisanlari.groupby(['model_vardiya_saatleri', 'working_date'])['model_kisi'].sum()
-        pt_vardiyalari = {saatler: {'en_cok_gunluk': int(pt_gunluk[saatler].max()),
-                                    'kisi_gun': int(pt_gunluk[saatler].sum())}
-                          for saatler in pt_gunluk.index.get_level_values(0).unique()}
-        devrik[kuyruk] = {'gunler': devrik_gunleri, 'kaynak_gun': kaynak_gun, 'vardiya': vardiya_kisileri,
-                          'pt': pt_vardiyalari, 'pt_gunler': pt_gunleri}
-        if verbose:
-            log.info(f"▶ Devrik {kuyruk}: {devrik_gunleri[0]}..{devrik_gunleri[-1]} ← {kaynak_gun} planı, "
-                  f"{sum(vardiya_kisileri.values())} inhouse / {len(vardiya_kisileri)} vardiya: "
-                  + ', '.join(f"{bas}-{bit} {kisi}" for (bas, bit), kisi in sorted(vardiya_kisileri.items())))
-            if pt_vardiyalari:
-                log.info(f"▶ Devrik {kuyruk} PT: {pt_gunleri[0]}..{pt_gunleri[-1]} → "
-                         + ', '.join(f"{bas}-{bit} en çok {bilgi['en_cok_gunluk']} kişi / {bilgi['kisi_gun']} kişi-gün"
-                                     for (bas, bit), bilgi in sorted(pt_vardiyalari.items())))
-    return devrik or None
+    return _kayit_bilgisi(*ayni_izli_versiyonlar[-1])
 
 
-def onceki_ay_gece_vardiyalari(df_onceki, yil, ay, config=CONFIG_UNIFIED,
-                               kuyruk_listesi=('kitle', 'kurumsal', 'gold')):
-    """Önceki ayın son günü GECE YARISINI AŞAN inhouse / PT / outsource vardiyaları.
+def _sayaci_oku():
+    """Versiyon sayacı → {'2026-12': 3, ...} (dosya yoksa boş)"""
+    # Sayaç dosyası henüz oluşmamış
+    if not os.path.exists(VERSIYON_SAYACI):
+        return {}
+    with open(VERSIYON_SAYACI) as dosya:
+        return json.load(dosya)
 
-    df_onceki'den (ör. 30 Eylül 17:00-01:00) → gece_sarkan_gunu girdisi:
-    {kuyruk: [(başlangıç, bitiş, 'inhouse' | 'part_time' | 'outsource', kişi), ...]}. Ayın günü ne
-    olursa olsun gerekir (1 Ekim 00:00-02:00 bu kişilerle dolu). Outsource yalnız df_onceki'de
-    outsource_flg kolonu varsa gelir; yoksa elle verilir (onceki_ay_bilgileri, elle_gece_vardiyalari).
+
+def yeni_versiyon_no(yil, ay):
+    """O ay için verilecek yeni versiyon: şimdiye kadar verilmiş en büyük numara + 1.
+
+    Sayaç ile klasördeki dosyaların büyüğü alınır → versiyon silinse de numara tekrar verilmez.
     """
-    gece_vardiyalari = {kuyruk: [] for kuyruk in kuyruk_listesi}
-    if df_onceki is None or len(df_onceki) == 0:
-        return gece_vardiyalari
-    kaynak_gun = (dt.date(yil, ay, 1) - dt.timedelta(days=1)).isoformat()
-    calisanlar = onceki_ay_planini_oku(df_onceki, kaynak_gun, config, kuyruk_listesi)
-    # Bitiş < başlangıç ve bitiş 00:00 değil → ertesi güne sarkıyor
-    calisanlar = calisanlar[calisanlar['model_vardiya_saatleri'].map(
-        lambda saatler: saatler[1] < saatler[0] and saatler[1] != '00:00')]
-    # Kuyruk × vardiya × şirket gruplarına göre kişiler toplanır
-    for (kuyruk, saatler, sirket), grup in calisanlar.groupby(
-            ['model_kuyrugu', 'model_vardiya_saatleri', 'model_sirket']):
-        gece_vardiyalari[kuyruk].append((saatler[0], saatler[1], sirket, int(grup['model_kisi'].sum())))
-    return gece_vardiyalari
+    klasordeki_en_buyuk = max([versiyon for versiyon, _, _ in _versiyonlar(yil, ay)], default=0)
+    sayactaki_en_buyuk = _sayaci_oku().get(f"{yil}-{ay:02d}", 0)
+    return max(klasordeki_en_buyuk, sayactaki_en_buyuk) + 1
+
+
+def kaydi_yaz(yil, ay, versiyon, iz, parcalar, ayin_gunleri, yardimci_gunler):
+    """Yeni versiyonu üç dosyaya yazar: bu ayın günleri, yardımcı günler, iz parçaları."""
+    dosya_adi = _dosya_adi(yil, ay, versiyon, iz)
+    ek_dosya = dosya_adi.replace('.pkl', '_ek.pkl')
+    with open(dosya_adi, 'wb') as dosya:
+        pickle.dump(ayin_gunleri, dosya)
+    with open(ek_dosya, 'wb') as dosya:
+        pickle.dump(yardimci_gunler, dosya)
+    with open(dosya_adi.replace('.pkl', '_iz.json'), 'w') as dosya:
+        json.dump(parcalar, dosya, indent=1, sort_keys=True)
+    sayac = _sayaci_oku()
+    ay_metni = f"{yil}-{ay:02d}"
+    sayac[ay_metni] = max(sayac.get(ay_metni, 0), versiyon)   # verilen numara sayaca işlenir
+    with open(VERSIYON_SAYACI, 'w') as dosya:
+        json.dump(sayac, dosya, indent=1, sort_keys=True)
+    log.info(f"\nKaydedildi: {dosya_adi} ({len(ayin_gunleri)} gün) + {ek_dosya} ({len(yardimci_gunler)} yardımcı gün)")
+
+
+def kaydi_oku(yil, ay, versiyon):
+    """Kayıtlı versiyonu okur → (bu ayın günleri, yardımcı günler). Versiyon yoksa hata verir."""
+    dosyalar = [dosya_adi for numara, _, dosya_adi in _versiyonlar(yil, ay) if numara == versiyon]
+    # İstenen versiyon klasörde yok
+    if not dosyalar:
+        raise FileNotFoundError(f"{yil}-{ay:02d} v{versiyon} kaydı bulunamadı")
+    dosya_adi = dosyalar[0]
+    with open(dosya_adi, 'rb') as dosya:
+        ayin_gunleri = pickle.load(dosya)
+    ek_dosya = dosya_adi.replace('.pkl', '_ek.pkl')
+    yardimci_gunler = {}
+    # Yardımcı günler ayrı dosyada (yoksa boş)
+    if os.path.exists(ek_dosya):
+        with open(ek_dosya, 'rb') as dosya:
+            yardimci_gunler = pickle.load(dosya)
+    log.info(f"Dosyadan yüklendi: {len(ayin_gunleri)} gün ({dosya_adi}) + {len(yardimci_gunler)} yardımcı gün")
+    return ayin_gunleri, yardimci_gunler
 
 
 
 
 
-def onceki_ay_bilgileri(df_onceki, yil, ay, config, elle_gece_vardiyalari=None, verbose=True):
-    """Önceki ayın planından ayı çözmek için gereken iki bilgi + pickle adı için gece listesi.
 
-    df_onceki              : önceki ayın Model-2 planı (yoksa None)
-    elle_gece_vardiyalari  : {kuyruk: [(başlangıç, bitiş, 'outsource', kişi), ...]} — df_onceki'de
-                             outsource_flg kolonu yoksa gece yarısını aşan outsource vardiyaları elle yazılır.
-                             Kolon varsa KULLANILMAZ (outsource df_onceki'den gelir, çift sayılmasın).
-                             Inhouse YAZILMAZ (df_onceki'den otomatik gelir, çift sayılır).
-    Dönüş: (devrik, gece_vardiyalari, onceki_ay_son_gun)
-      devrik            → ayi_coz'a; ay Salı-Cuma başlamıyorsa None
-      gece_vardiyalari  → girdi izine girer (kayit.girdi_izi)
-      onceki_ay_son_gun → ayi_coz'a; gece sarkanı yoksa None
+
+
+
+
+# =============================================================================
+# KAYIT — bir ayın çözümü daha önce yapıldı mı, girdiler aynı mı?
+# =============================================================================
+# Girdi izini hesaplar ve modelin çalışıp çalışmayacağına karar verir. Sonucun NEREYE
+# yazıldığını bilmez: yazma / okuma saklama.py'de (canlıda değişecek tek dosya o).
+#
+# KARAR (kayit_karari)
+#   o ay için kayıt yok                       → 'yeni'     model çalışır, yeni versiyon saklanır
+#   HERHANGİ bir versiyonun girdi izi aynı    → 'ayni'     model ÇALIŞMAZ, o versiyon gösterilir
+#   hiçbir versiyonun izi aynı değil          → 'degisti'  model çalışır, yeni versiyon saklanır
+#   Yeni versiyon numarası = o ay şimdiye kadar verilmiş en büyük numara + 1 (silinen numara
+#   tekrar verilmez, saklama.yeni_versiyon_no).
+#
+# GİRDİ İZİ = yalnız MODELİN KULLANDIĞI veri:
+#   tahmin  → tarih kolonları + kuyruk ve alt kuyruk çağrı kolonları, ayın 1'i … son haftanın
+#             Pazar'ı + 1 gün (ertesi gün bakışı) arasındaki satırlar
+#   AHT     → yalnız config kuyruklarının (actual_name) satırları
+#   vardiya tabloları (vardiya kolonları + available_days) · config'in her bölümü
+#   önceki aydan yalnız modelin kullandığı: devrik hafta + ayın 1'ine gece sarkanı
+#   Model KODU ize girmez (canlıda kod sabit).
+# =============================================================================
+
+import hashlib                   # kısa iz kodu üretmek için
+import datetime as dt            # tahmin izinin gün aralığı için
+import pandas as pd              # tahmin tablosunun gün kolonunu okumak için
+
+import saklama
+from aylik_cozum import ayin_haftalari
+
+
+# İz parçalarının ekranda görünen Türkçe adları (değişeni göstermek için)
+PARCA_ADLARI = {'tahmin': 'çağrı tahmini', 'aht': 'AHT', 'vardiya': 'vardiya tabloları',
+                'devrik_hafta': 'devrik hafta', 'gece_sarkani': 'gece sarkanı'}
+
+
+# =============================================================================
+# İZ ÜRETME
+# =============================================================================
+
+def ayar_izi(deger):
+    """Sözlük / liste / demeti anahtar tipinden bağımsız, sıralı ve kararlı bir metne çevirir.
+
+    Aynı ayarlar her zaman aynı metni verir → girdi izi de aynı olur.
     """
-    kuyruk_listesi = tuple(kuyruklar(config))
-    devrik = devrik_dagilimi(df_onceki, yil, ay, config=config, kuyruk_listesi=kuyruk_listesi, verbose=verbose)
-    onceki_ayin_son_gunu = (dt.date(yil, ay, 1) - dt.timedelta(days=1)).isoformat()
-    # Önceki ayın gece vardiyaları: inhouse / PT otomatik; outsource otomatik (outsource_flg varsa) ya da elle
-    gece_vardiyalari = onceki_ay_gece_vardiyalari(df_onceki, yil, ay, config=config, kuyruk_listesi=kuyruk_listesi)
-    outsource_tabloda = df_onceki is not None and any(str(kolon).strip().lower() == 'outsource_flg'
-                                                      for kolon in df_onceki.columns)
-    if outsource_tabloda:
-        # Outsource tablodan geldi; elle liste doluysa çift sayılmasın diye kullanılmaz
-        if any((elle_gece_vardiyalari or {}).values()):
-            log.warning("⚠ df_onceki'de outsource_flg var → ELLE_GECE_VARDIYALARI kullanılmadı (outsource tablodan)")
-    else:
-        for kuyruk, elle_liste in (elle_gece_vardiyalari or {}).items():
-            gece_vardiyalari.setdefault(kuyruk, []).extend(elle_liste)
-    onceki_ay_son_gun = gece_sarkan_gunu(gece_vardiyalari) if any(gece_vardiyalari.values()) else None
-    if onceki_ay_son_gun:
-        for kuyruk, liste in gece_vardiyalari.items():
-            if liste:
-                log.info(f"▶ {onceki_ayin_son_gunu} gece sarkanı {kuyruk}: "
-                      + ', '.join(f"{bas}-{bit} {sirket} {kisi}" for bas, bit, sirket, kisi in liste))
-    else:
-        log.warning(f"⚠ {onceki_ayin_son_gunu} gece sarkanı YOK (df_onceki'de gece yarısını aşan vardiya yok, "
-              f"elle de verilmedi) → ayın 1'i gece slotlarında sarkan kadro sayılmaz")
-    return devrik, gece_vardiyalari, onceki_ay_son_gun
+    if isinstance(deger, dict):
+        # Anahtarlar metin olarak sıralanır (sayı ve metin anahtarlar karışık olabilir)
+        return "{" + ",".join(f"{anahtar!s}:{ayar_izi(icerik)}"
+                              for anahtar, icerik in sorted(deger.items(), key=lambda cift: str(cift[0]))) + "}"
+    if isinstance(deger, (list, tuple, set)):
+        elemanlar = [ayar_izi(eleman) for eleman in deger]
+        # Kümenin sırası belli değil → sıralanır; liste ve demetin sırası korunur
+        return "[" + ",".join(sorted(elemanlar) if isinstance(deger, set) else elemanlar) + "]"
+    return repr(deger)
+
+
+def kisa_iz(metin):
+    """Metnin 10 karakterlik özeti"""
+    return hashlib.md5(metin.encode()).hexdigest()[:10]
+
+
+def tablo_izi(tablo, kolonlar):
+    """Tablonun YALNIZ verilen kolonlarının içerik izi. Satır sırasından bağımsız.
+
+    Modelin okumadığı kolon değişirse iz değişmez (boşuna yeniden çalışmasın).
+    Sayılar 6 basamağa yuvarlanır (42.7 ile 42.70000001 aynı sayılır). Tablo yoksa 'yok'.
+    """
+    if tablo is None:
+        return 'yok'
+    kullanilan_kolonlar = [kolon for kolon in kolonlar if kolon in tablo.columns]
+    satirlar = tablo[kullanilan_kolonlar].to_csv(index=False, float_format='%.6f').splitlines()
+    return kisa_iz("\n".join(sorted(satirlar)))      # sıralı satırlar → satır sırası önemsiz
+
+
+def tahmin_kolonlari(config, df_forecast):
+    """Tahmin tablosundan modelin okuduğu kolonlar (yarim_saatlik_cagri_tablosu ile aynı kural):
+    tarih kolonları + her kuyruğun çağrı kolonu + alt kuyrukların bulunan çağrı kolonu."""
+    forecast_kolonlari = config['genel']['forecast_cols']
+    kolonlar = [forecast_kolonlari['datetime'], forecast_kolonlari['date']]
+    # Kuyruk toplam çağrı kolonu (config'te yazılmamışsa '<KUYRUK>_NOF_CALL')
+    for kuyruk in config:
+        if kuyruk != 'genel':
+            kolonlar.append(config[kuyruk].get('forecast_col', f"{kuyruk.upper()}_NOF_CALL"))
+    # Alt kuyruk kolonu: üç olası addan tabloda ilk bulunan
+    for kuyrugun_ahtleri in (config['genel'].get('sub_queues') or {}).values():
+        for alt_kuyruk in kuyrugun_ahtleri.get('queues', []):
+            for aday_kolon in [f"{alt_kuyruk}_NOF_CALL", f"{alt_kuyruk}_nof_call", alt_kuyruk]:
+                if aday_kolon in df_forecast.columns:
+                    kolonlar.append(aday_kolon)
+                    break                              # ilk bulunan yeter
+    return kolonlar
+
+
+def tahminin_kullanilan_gunleri(config, df_forecast, yil, ay):
+    """Tahmin tablosunun modelin baktığı günleri: ayın 1'i … son haftanın Pazar'ı + 1 gün.
+
+    Son haftanın Pazar'ına kadar sonraki ayın günleri de çözülür (ayin_haftalari); +1 gün
+    o Pazar'ın ertesi gün bakışı için.
+    """
+    ilk_gun = dt.date(yil, ay, 1)
+    son_gun = dt.date.fromisoformat(ayin_haftalari(yil, ay)[-1][1][-1]) + dt.timedelta(days=1)
+    gunler = pd.to_datetime(df_forecast[config['genel']['forecast_cols']['date']], dayfirst=True).dt.date
+    return df_forecast[(gunler >= ilk_gun) & (gunler <= son_gun)]
+
+
+def girdi_izi(config, yil, ay, df_forecast, df_aht, vardiya_tablolari, devrik, gece_vardiyalari):
+    """Bir koşunun, modelin KULLANDIĞI bütün girdilerinin izi. Dönüş: (iz, parçalar)
+
+    parçalar = {parça adı: kısa iz}. İz bunların birleşimidir; parçalar yan dosyaya yazılır,
+    böylece girdi değişince hangisinin değiştiği söylenebilir.
+    Önceki ay tablosu ize girmez: ondan modelin kullandığı devrik hafta ve gece sarkanı girer.
+    """
+    tahmin = None
+    # Tahminden yalnız modelin baktığı günler ve kolonlar
+    if df_forecast is not None:
+        tahmin = tahminin_kullanilan_gunleri(config, df_forecast, yil, ay)
+        tahmin = tahmin[[kolon for kolon in tahmin_kolonlari(config, df_forecast) if kolon in tahmin.columns]]
+    aht = None
+    # AHT'den yalnız config kuyruklarının satırları (aht_tablosunu_yukle de yalnız bunları okur)
+    if df_aht is not None:
+        kuyruk_adlari = [config[kuyruk].get('actual_name') for kuyruk in config if kuyruk != 'genel']
+        aht = df_aht[df_aht['line_based_main_group'].isin(kuyruk_adlari)]
+    vardiya_kolonlari = list(config['genel']['shift_columns'].values()) + ['available_days']
+
+    parcalar = {
+        'tahmin': tablo_izi(tahmin, list(tahmin.columns) if tahmin is not None else []),
+        'aht': tablo_izi(aht, ['line_based_main_group', 'sub_queue', 'saat', 'weighted_avg_aht']),
+        'vardiya': kisa_iz("|".join(f"{kuyruk}:{tablo_izi(tablo, vardiya_kolonlari)}"
+                                    for kuyruk, tablo in sorted(vardiya_tablolari.items()))),
+        'devrik_hafta': kisa_iz(ayar_izi(devrik or {})),
+        'gece_sarkani': kisa_iz(ayar_izi(gece_vardiyalari)),
+    }
+    # Config her bölümüyle ayrı parça: 'ayar:kitle' değiştiyse kitle ayarı değişmiştir.
+    # 'sub_queues' (AHT'den doldurulur) hariç: AHT zaten kendi parçasında.
+    for bolum, ayarlar in config.items():
+        if bolum == 'genel':
+            ayarlar = {anahtar: deger for anahtar, deger in ayarlar.items() if anahtar != 'sub_queues'}
+        parcalar[f"ayar:{bolum}"] = kisa_iz(ayar_izi(ayarlar))
+    iz = kisa_iz("|".join(f"{ad}={parcalar[ad]}" for ad in sorted(parcalar)))
+    return iz, parcalar
+
+
+# =============================================================================
+# KARAR
+# =============================================================================
+
+def kayit_karari(yil, ay, iz, parcalar):
+    """Bu ay için model çalışsın mı, çalışmasın mı?
+
+    Dönüş: {'karar': 'yeni' | 'ayni' | 'degisti', 'versiyon': N, 'iz': girdi izi, 'mesaj': ekran metni}
+    'ayni' → N bu girdilerle çalışmış kayıtlı versiyon, okunacak (son versiyon olmayabilir).
+    'yeni' / 'degisti' → N yeni versiyon (daha önce hiç verilmemiş numara), model çalışacak.
+    """
+    ay_metni = f"{yil}-{ay:02d}"
+    son_kayit = saklama.son_kaydi_getir(yil, ay)
+    # Bu ay için hiç kayıt yok → ilk koşu
+    if son_kayit is None:
+        yeni_versiyon = saklama.yeni_versiyon_no(yil, ay)
+        return {'karar': 'yeni', 'versiyon': yeni_versiyon, 'iz': iz,
+                'mesaj': f"▶ {ay_metni}: kayıt yok → model çalışacak (v{yeni_versiyon})"}
+    son_versiyon = son_kayit['versiyon']
+    ayni_kayit = saklama.iz_ile_kaydi_getir(yil, ay, iz)
+    # Bu girdilerle daha önce çalışılmış (hangi versiyon olursa olsun) → modeli tekrar çalıştırma
+    if ayni_kayit is not None:
+        bulunan = ayni_kayit['versiyon']
+        son_notu = f" (son versiyon v{son_versiyon})" if bulunan != son_versiyon else ""
+        return {'karar': 'ayni', 'versiyon': bulunan, 'iz': iz,
+                'mesaj': f"▶ {ay_metni}: girdiler v{bulunan} ile aynı → model çalışmayacak, "
+                         f"v{bulunan} gösteriliyor{son_notu}"}
+    # Girdiler yeni → yeni versiyon; eski versiyonlar silinmez, değişen parçalar son versiyona göre
+    yeni_versiyon = saklama.yeni_versiyon_no(yil, ay)
+    degisenler = degisen_girdiler(son_kayit['parcalar'], parcalar)
+    degisen_metni = ', '.join(degisenler) if degisenler is not None else 'bilinmiyor (iz parçaları yok)'
+    return {'karar': 'degisti', 'versiyon': yeni_versiyon, 'iz': iz,
+            'mesaj': f"▶ {ay_metni}: girdiler v{son_versiyon}'den farklı [{degisen_metni}] "
+                     f"→ model çalışacak (v{yeni_versiyon})"}
+
+
+def degisen_girdiler(eski_parcalar, parcalar):
+    """Kayıtlı versiyonla karşılaştırıp değişen parçaların adları. Eski parçalar yoksa None (bilinmiyor)"""
+    if eski_parcalar is None:
+        return None
+    degisenler = [ad for ad in sorted(set(parcalar) | set(eski_parcalar)) if parcalar.get(ad) != eski_parcalar.get(ad)]
+    # 'ayar:kitle' → 'kitle ayarları', diğerleri Türkçe adıyla
+    return [f"{ad[5:]} ayarları" if ad.startswith('ayar:') else PARCA_ADLARI.get(ad, ad) for ad in degisenler]
+
+
+# =============================================================================
+# KAYDET / YÜKLE  (nereye yazılacağı saklama.py'de)
+# =============================================================================
+
+def sonucu_kaydet(sonuc, yil, ay, karar, parcalar):
+    """Sonucu bu ayın günleri ve sonraki ayın yardımcı günleri diye ayırıp yeni versiyon olarak saklar.
+
+    Model-2 ana kayıttaki her günü plan günü sayar; yardımcı günler o yüzden ayrı.
+    Dönüş: (bu ayın sonucu, yardımcı günlerin sonucu)
+    """
+    ay_metni = f"{yil}-{ay:02d}"
+    yardimci_gunler = {gun: deger for gun, deger in sonuc.items() if not gun.startswith(ay_metni)}
+    ayin_gunleri = {gun: deger for gun, deger in sonuc.items() if gun.startswith(ay_metni)}
+    saklama.kaydi_yaz(yil, ay, karar['versiyon'], karar['iz'], parcalar, ayin_gunleri, yardimci_gunler)
+    return ayin_gunleri, yardimci_gunler
+
+
+def sonucu_yukle(yil, ay, karar):
+    """Kararın gösterdiği kayıtlı versiyonu getirir → (bu ayın sonucu, yardımcı günlerin sonucu)"""
+    return saklama.kaydi_oku(yil, ay, karar['versiyon'])
+
+
+def excel_adi(yil, ay, karar):
+    """Excel adı kayıtla aynı versiyonu ve izi taşır: vardiya_plani_<yıl>_<ay>_v<N>_<girdi izi>.xlsx"""
+    return f"vardiya_plani_{yil}_{ay:02d}_v{karar['versiyon']}_{karar['iz']}.xlsx"
 
 
 
 
-    def kural_part_time(self):
-        """K6 — PART-TIME.
 
-        P = PT kişi sayısı. Her PT haftada 5 gün çalışır, hafta sonu hepsi çalışır.
-          · bir günde en fazla P PT
-          · hafta sonu her gün tam P (hafta_sonu_tam True ise)
-          · haftalık toplam PT kişi-gün = 5 × P (kısmi haftada gün sayısıyla oranlanır); sapma cezalı
-          · devrik hafta (part_time.devrik, 2026-12-22): takvim haftasının önceki aya düşen günlerinde
-            çalışan PT'ler aynı vardiyada devam eder; her PT o takvim haftasında hafta içi tam 3 gün
-        """
-        pt, kisi_gun, pt_kisi_sayisi = self.pt_vardiyalar, self.kisi_gun, self.pt_kisi_sayisi
-        self.pt_sapmasi = None                         # (altında kalma, aşma, hedef)
-        self.pt_grubu = {}                             # vardiya → hafta içi grup büyüklüğü değişkeni (2026-12-17)
-        self.pt_devrigi = None                         # devrik haftada önceki ayın PT'leri (2026-12-22)
-        if not (pt and pt_kisi_sayisi > 0):
-            return
-        part_time = self.ayarlar['part_time']
-        # Günlük sınır: hafta sonu tam P, hafta içi en fazla P
-        for gun in self.gunler:
-            gunun_pt_kisileri = [kisi_gun[(vardiya, gun)] for vardiya in pt if (vardiya, gun) in kisi_gun]
-            if not gunun_pt_kisileri:
-                continue
-            if part_time.get('hafta_sonu_tam', True) and self.gunun_tipi[gun] != 'hafta_ici':
-                self.problem += lpSum(gunun_pt_kisileri) == pt_kisi_sayisi
-            else:
-                self.problem += lpSum(gunun_pt_kisileri) <= pt_kisi_sayisi
-        haftanin_pt_kisileri = [kisi_gun[(vardiya, gun)] for gun in self.gunler for vardiya in pt
-                                if (vardiya, gun) in kisi_gun]
-        if not haftanin_pt_kisileri:
-            return
-        # Haftalık hedef: (haftada kaç gün) × P × (haftadaki gün ÷ 7)
-        hedef = int(round(part_time.get('hafta_gun', 5) * pt_kisi_sayisi * len(self.gunler) / 7.0))
 
-        # ---- PT devriği (part_time.devrik, 2026-12-22) ----
-        # Ay Salı-Cuma başlıyorsa takvim haftasının ilk günleri önceki ayda. O günlerde çalışan PT'ler
-        # (vardiya başına en yüksek günlük kişi ve toplam kişi-gün, devrik_dagilimi okur) bu hafta da
-        # aynı vardiyada kalır ve takvim haftasında her PT hafta içi tam (hafta_gun − 2) = 3 gün çalışır.
-        # Haftalık hedef = takvim haftasının hedefi (5 × P) − önceki ayda çalışılan PT kişi-gün.
-        tam_hafta_ici_gun = part_time['hafta_gun'] - 2            # bir PT'nin tam haftada hafta içi günü
-        pt_devrigi = None                              # {vardiya: {'en_cok_gunluk', 'kisi_gun'}} ya da None
-        devrik_pt = (self.devrik or {}).get('pt') or {}
-        # Kural yalnız açıkken, hafta içi aynı vardiya da açıkken ve bu hafta devrik günleri içeriyorsa
-        if (part_time['devrik'] and part_time['hafta_ici_ayni_vardiya'] and devrik_pt
-                and set(self.devrik.get('gunler') or []) & set(self.hafta_ici_gunleri)):
-            saatten_pt_vardiyasina = {(baslangic_saati_duzelt(self.kapsama[vardiya]['start']),
-                                       baslangic_saati_duzelt(self.kapsama[vardiya]['end'])): vardiya
-                                      for vardiya in pt}
-            eslesen = {saatten_pt_vardiyasina.get((baslangic_saati_duzelt(baslangic), baslangic_saati_duzelt(bitis))): bilgi
-                       for (baslangic, bitis), bilgi in devrik_pt.items()}
-            # Her vardiyaya en az: önceki aydaki en yüksek gün ve kişi-gün ÷ 3 (yukarı)
-            en_az_grup = sum(max(bilgi['en_cok_gunluk'], -(-bilgi['kisi_gun'] // tam_hafta_ici_gun))
-                             for bilgi in eslesen.values())
-            hafta_ici_acik = {vardiya for vardiya in pt
-                              if any((vardiya, gun) in kisi_gun for gun in self.hafta_ici_gunleri)}
-            # Önceki ayın bir PT vardiyası bu ayın listesinde yoksa ya da hafta içi açılamıyorsa kurulamaz
-            if None in eslesen or not set(eslesen) <= hafta_ici_acik:
-                log.warning(f"  ⚠ {self.queue} PT devriği uygulanmadı: önceki ayın PT vardiyası bu ayın "
-                            f"PT listesinde yok {sorted(devrik_pt)}")
-            # Önceki ayda çalışan PT'ler bu ayın P'sine sığmıyorsa kurulamaz
-            elif en_az_grup > pt_kisi_sayisi:
-                log.warning(f"  ⚠ {self.queue} PT devriği uygulanmadı: önceki ayın PT'leri en az {en_az_grup} kişi, "
-                            f"bu ayın P'si {pt_kisi_sayisi}")
-            else:
-                pt_devrigi = eslesen
-                hedef = part_time['hafta_gun'] * pt_kisi_sayisi - sum(bilgi['kisi_gun'] for bilgi in eslesen.values())
-                log.info(f"  {self.queue} PT devriği: haftalık hedef {hedef} (önceki ayda "
-                         f"{sum(bilgi['kisi_gun'] for bilgi in eslesen.values())} kişi-gün) · "
-                         + ', '.join(f"{vardiya} ≥ {bilgi['en_cok_gunluk']} kişi" for vardiya, bilgi in sorted(eslesen.items())))
-        self.pt_devrigi = pt_devrigi
-        altinda_kalma = LpVariable("pt_lo", lowBound=0, cat='Continuous')
-        asma = LpVariable("pt_hi", lowBound=0, cat='Continuous')
-        self.pt_sapmasi = (altinda_kalma, asma, hedef)
-        self.problem += lpSum(haftanin_pt_kisileri) + altinda_kalma - asma == hedef
-        self.maliyetler.append((altinda_kalma + asma) * self.ayarlar['pt_hedef_sapma'])
-        # Haftalık üst sınır KESİN (2026-12-11): bir PT haftada 'hafta_gun' günden fazla çalışamaz.
-        # Hedefin altında kalmak yumuşak (yukarıdaki ceza), üstüne çıkmak yasak.
-        # Hafta yalnız hafta sonundan oluşuyorsa (ay Cmt/Pzr başlıyor) hafta sonu tam P zorunluluğu
-        # oranlanmış hedeften büyük olabilir → sınır ikisinin büyüğü (yoksa çözümsüz kalır).
-        hafta_sonu_zorunlu_pt = (pt_kisi_sayisi * sum(1 for gun in self.gunler
-                                                      if self.gunun_tipi[gun] != 'hafta_ici'
-                                                      and any((vardiya, gun) in kisi_gun for vardiya in pt))
-                                 if part_time.get('hafta_sonu_tam', True) else 0)
-        self.problem += lpSum(haftanin_pt_kisileri) <= max(hedef, hafta_sonu_zorunlu_pt)
-        # Kesin hedef (part_time.hedef_kesin, 2026-12-11): hedefin ALTI da yasak → her hafta tam hedef.
-        # Hafta içi tavanı yukarı yuvarlandığı için hedefe her zaman ulaşılabilir (çözümsüz kalmaz).
-        if part_time['hedef_kesin']:
-            self.problem += lpSum(haftanin_pt_kisileri) >= max(hedef, hafta_sonu_zorunlu_pt)
-
-        # ---- hafta içi günlere eşit pay (fazla dağıtımı açıkken) ----
-        # Her hafta içi gün en fazla YUKARI YUVARLA((hedef − hafta sonu PT) ÷ hafta içi gün) (+ tolerans).
-        # Olmasa haftalık hedef tek güne yığılabiliyordu (19, 19, 0, 19, 0 gibi).
-        # Yukarı yuvarlama (2026-12-11): aşağı yuvarlanınca hedefe hiç ulaşılamıyordu
-        # (yatırım P=1: 3 ÷ 5 = 0,6 → 0, hafta içi hiç PT yok). Kişi tam sayı olduğu için
-        # sağ tarafa (gün sayısı − 1) eklemek yukarı yuvarlamayla aynıdır:
-        #     gün sayısı × günün PT'si + hafta sonu toplamı ≤ hedef + gün sayısı × tolerans + (gün sayısı − 1)
-        dagitim_ayarlari = self.ayarlar.get('surplus', {}) or {}
-        if (dagitim_ayarlari.get('enabled', False) and dagitim_ayarlari.get('part_time_enabled', True)
-                and self.hafta_ici_gunleri):
-            hafta_ici_gun_sayisi = len(self.hafta_ici_gunleri)
-            tolerans = int(dagitim_ayarlari.get('pt_gun_tol', 0) or 0)     # gün başına (bugün 0)
-            hafta_sonu_pt = [kisi_gun[(vardiya, gun)] for gun in self.hafta_sonu_gunleri for vardiya in pt
-                             if (vardiya, gun) in kisi_gun]
-            for gun in self.hafta_ici_gunleri:
-                gunun_pt_kisileri = [kisi_gun[(vardiya, gun)] for vardiya in pt if (vardiya, gun) in kisi_gun]
-                if gunun_pt_kisileri:
-                    self.problem += (hafta_ici_gun_sayisi * lpSum(gunun_pt_kisileri) + lpSum(hafta_sonu_pt)
-                                     <= hedef + hafta_ici_gun_sayisi * tolerans + (hafta_ici_gun_sayisi - 1))
-
-        # ---- hafta içi aynı vardiya (part_time.hafta_ici_ayni_vardiya, 2026-12-17) ----
-        # Her PT hafta içi tek vardiyada çalışsın (Model-2 kişiyi o vardiyaya sabitleyebilsin).
-        # Her PT vardiyasının bir hafta içi GRUBU var (grup = o vardiyada çalışan PT sayısı):
-        #   · grupların toplamı = P (her PT tek grupta; kısa haftada da hiçbir PT hafta içi boş kalmaz)
-        #   · hafta içi hiçbir gün vardiyanın kişisi grubunu aşamaz
-        #   · vardiyanın hafta içi toplamı = grup × kişi başı hafta içi gün
-        # Kişi başı hafta içi gün = (haftalık hedef − hafta sonu PT) ÷ P: tam haftada (5×P − 2×P) ÷ P = 3.
-        # Kısa haftada küsuratlı olabilir → toplam, grup × aşağı yuvarlanmış ile grup × yukarı
-        # yuvarlanmış gün arasında kalır (kimi PT bir gün az, kimi bir gün fazla çalışır).
-        if part_time['hafta_ici_ayni_vardiya'] and self.hafta_ici_gunleri:
-            hafta_ici_kisi_gun = max(0, max(hedef, hafta_sonu_zorunlu_pt) - hafta_sonu_zorunlu_pt)
-            en_az_gun = hafta_ici_kisi_gun // pt_kisi_sayisi        # kişi başı gün, aşağı yuvarlanmış
-            en_cok_gun = -(-hafta_ici_kisi_gun // pt_kisi_sayisi)   # kişi başı gün, yukarı yuvarlanmış
-            for vardiya in pt:
-                vardiyanin_kisileri = [kisi_gun[(vardiya, gun)] for gun in self.hafta_ici_gunleri
-                                       if (vardiya, gun) in kisi_gun]
-                if not vardiyanin_kisileri:
-                    continue                           # vardiya hafta içi açılamıyor
-                grup = LpVariable(f"ptg_{vardiya}", lowBound=0, cat='Integer')
-                self.pt_grubu[vardiya] = grup
-                # Hiçbir gün grubu aşmasın
-                for gunun_kisisi in vardiyanin_kisileri:
-                    self.problem += gunun_kisisi <= grup
-                if pt_devrigi is not None:
-                    # Devrik hafta: önceki ayda bu vardiyada çalışanlar grupta kalır; grubun takvim
-                    # haftasındaki hafta içi kişi-günü tam 3 × grup (önceki ayın günleri dahil)
-                    onceki = pt_devrigi.get(vardiya, {'en_cok_gunluk': 0, 'kisi_gun': 0})
-                    self.problem += grup >= onceki['en_cok_gunluk']
-                    self.problem += lpSum(vardiyanin_kisileri) == tam_hafta_ici_gun * grup - onceki['kisi_gun']
-                    continue
-                # Grubun her kişisi kişi başı gün kadar çalışsın
-                self.problem += lpSum(vardiyanin_kisileri) >= en_az_gun * grup
-                self.problem += lpSum(vardiyanin_kisileri) <= en_cok_gun * grup
-            # Her PT tek grupta: grupların toplamı P
-            if self.pt_grubu:
-                self.problem += lpSum(self.pt_grubu.values()) == pt_kisi_sayisi
+        # 5) kayıt kararı: bu ay için kayıt var mı, girdiler herhangi bir versiyonla aynı mı?
+        girdi_izi, iz_parcalari = kayit.girdi_izi(config, yil, ay, df_forecast, df_aht, vardiya_tablolari,
+                                                  devrik, gece_vardiyalari)
 
 
 
 
-        'onceki_ay_tablosu': tablo_izi(df_onceki, ['working_date', 'line_based_main_group', 'vardiya',
-                                                   'kismi_flg', 'kisi_sayisi', 'outsource_flg']),   # outsource_flg yoksa atlanır
 
 
 
 
-        # outsource_flg varsa gece outsource tablodan, yoksa main.py'deki elle listeden gelir
-        outsource_kaynagi = 'tablodan' if 'outsource_flg' in df_onceki.columns else 'ELLE_GECE_VARDIYALARI listesinden'
-        print(f"  outsource_flg {'var' if 'outsource_flg' in df_onceki.columns else 'yok'} → gece outsource {outsource_kaynagi}")
+# %% [HÜCRE 6] — Çöz (girdiler herhangi bir versiyonla aynıysa o kayıtlı çıktıyı yükle)
+GIRDI_IZI, IZ_PARCALARI = kayit.girdi_izi(CONFIG, YIL, AY, df_forecast, df_aht, vardiya_tablolari,
+                                          DEVRIK, GECE_VARDIYALARI)
+KARAR = kayit.kayit_karari(YIL, AY, GIRDI_IZI, IZ_PARCALARI)
+log.info(KARAR['mesaj'])
+if KARAR['karar'] == 'ayni':
+    kayitli = kayit.sonucu_yukle(YIL, AY, KARAR)
+else:
+    sonuc = aylik_cozum.ayi_coz(YIL, AY, df_forecast, vardiya_tablolari, config=CONFIG,
+                                kuyruk_listesi=KUYRUKLAR, onceki_ay_son_gun=ONCEKI_AY_SON_GUN,
+                                verbose=True, devrik=DEVRIK)
+    kayitli = kayit.sonucu_kaydet(sonuc, YIL, AY, KARAR, IZ_PARCALARI)
+results, results_ek = kayitli          # results: bu ayın günleri · results_ek: sonraki ayın yardımcı günleri

@@ -157,6 +157,46 @@ def onceki_ay_gece_vardiyalari(df_onceki, yil, ay, config=CONFIG_UNIFIED,
 
 
 
+def onceki_ay_bilgileri(df_onceki, yil, ay, config, elle_gece_vardiyalari=None, verbose=True):
+    """Önceki ayın planından ayı çözmek için gereken iki bilgi + pickle adı için gece listesi.
+
+    df_onceki              : önceki ayın Model-2 planı (yoksa None)
+    elle_gece_vardiyalari  : {kuyruk: [(başlangıç, bitiş, 'outsource', kişi), ...]} — df_onceki'de
+                             outsource_flg kolonu yoksa gece yarısını aşan outsource vardiyaları elle yazılır.
+                             Kolon varsa KULLANILMAZ (outsource df_onceki'den gelir, çift sayılmasın).
+                             Inhouse YAZILMAZ (df_onceki'den otomatik gelir, çift sayılır).
+    Dönüş: (devrik, gece_vardiyalari, onceki_ay_son_gun)
+      devrik            → ayi_coz'a; ay Salı-Cuma başlamıyorsa None
+      gece_vardiyalari  → girdi izine girer (kayit.girdi_izi)
+      onceki_ay_son_gun → ayi_coz'a; gece sarkanı yoksa None
+    """
+    kuyruk_listesi = tuple(kuyruklar(config))
+    devrik = devrik_dagilimi(df_onceki, yil, ay, config=config, kuyruk_listesi=kuyruk_listesi, verbose=verbose)
+    onceki_ayin_son_gunu = (dt.date(yil, ay, 1) - dt.timedelta(days=1)).isoformat()
+    # Önceki ayın gece vardiyaları: inhouse / PT otomatik; outsource otomatik (outsource_flg varsa) ya da elle
+    gece_vardiyalari = onceki_ay_gece_vardiyalari(df_onceki, yil, ay, config=config, kuyruk_listesi=kuyruk_listesi)
+    outsource_tabloda = df_onceki is not None and any(str(kolon).strip().lower() == 'outsource_flg'
+                                                      for kolon in df_onceki.columns)
+    if outsource_tabloda:
+        # Outsource tablodan geldi; elle liste doluysa çift sayılmasın diye kullanılmaz
+        if any((elle_gece_vardiyalari or {}).values()):
+            log.warning("⚠ df_onceki'de outsource_flg var → ELLE_GECE_VARDIYALARI kullanılmadı (outsource tablodan)")
+    else:
+        for kuyruk, elle_liste in (elle_gece_vardiyalari or {}).items():
+            gece_vardiyalari.setdefault(kuyruk, []).extend(elle_liste)
+    onceki_ay_son_gun = gece_sarkan_gunu(gece_vardiyalari) if any(gece_vardiyalari.values()) else None
+    if onceki_ay_son_gun:
+        for kuyruk, liste in gece_vardiyalari.items():
+            if liste:
+                log.info(f"▶ {onceki_ayin_son_gunu} gece sarkanı {kuyruk}: "
+                      + ', '.join(f"{bas}-{bit} {sirket} {kisi}" for bas, bit, sirket, kisi in liste))
+    else:
+        log.warning(f"⚠ {onceki_ayin_son_gunu} gece sarkanı YOK (df_onceki'de gece yarısını aşan vardiya yok, "
+              f"elle de verilmedi) → ayın 1'i gece slotlarında sarkan kadro sayılmaz")
+    return devrik, gece_vardiyalari, onceki_ay_son_gun
+
+
+
 
     def kural_part_time(self):
         """K6 — PART-TIME.

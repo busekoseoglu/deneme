@@ -1,22 +1,29 @@
 # =============================================================================
 # SAKLAMA — koşu sonuçlarının nereye, nasıl yazılıp okunduğu
 # =============================================================================
-# Model-1'in depolamayı bilen TEK dosyası. Şimdilik çalışılan klasöre pickle yazar.
-# Canlıda veri tabanına geçilecekse YALNIZ bu dosya yeniden yazılır: aşağıdaki beş
+# Model-1'in depolamayı bilen TEK dosyası. Şimdilik ciktilar/ klasörüne pickle yazar.
+# Canlıda veri tabanına geçilecekse YALNIZ bu dosya yeniden yazılır: aşağıdaki altı
 # fonksiyon aynı adla, aynı girdi ve dönüşle kalırsa başka hiçbir dosyaya dokunulmaz.
 #
 #   son_kaydi_getir(yil, ay)                       → o ayın son versiyonu ya da None
 #   iz_ile_kaydi_getir(yil, ay, iz)                → bu girdi iziyle çalışmış en yeni versiyon ya da None
 #   yeni_versiyon_no(yil, ay)                      → o ay için verilecek yeni versiyon numarası
 #   kaydi_yaz(yil, ay, versiyon, iz, parcalar,
-#             ayin_gunleri, yardimci_gunler)       → yeni versiyonu yazar
+#             ayin_gunleri, yardimci_gunler,
+#             kosu_zamani)                         → yeni versiyonu kendi klasörüne yazar
 #   kaydi_oku(yil, ay, versiyon)                   → (ayin_gunleri, yardimci_gunler)
+#   kayit_klasoru(yil, ay, versiyon)               → versiyonun klasörü (Excel buraya yazılır)
 #
-# Bir versiyonun dosyaları (çalışılan klasörde):
-#   m1_<yıl>_<ay>_v<N>_<girdi izi>.pkl        bu ayın günleri (Model-2 bunu okur)
-#   m1_<yıl>_<ay>_v<N>_<girdi izi>_ek.pkl     sonraki ayın yardımcı günleri
-#   m1_<yıl>_<ay>_v<N>_<girdi izi>_iz.json    girdi izinin parçaları (neyin değiştiğini göstermek için)
-#   m1_versiyon_sayaci.json                   her ay için verilmiş en büyük versiyon {"2026-12": 3}
+# Klasörler (çalışılan klasörün altında):
+#   ciktilar/m1_versiyon_sayaci.json                 her ay için verilmiş en büyük versiyon {"2026-12": 3}
+#   ciktilar/<yıl>_<ay>/v<N>_<girdi izi>_<koşu zamanı>/
+#       m1_<yıl>_<ay>_v<N>_<girdi izi>.pkl        bu ayın günleri (Model-2 bunu okur)
+#       m1_<yıl>_<ay>_v<N>_<girdi izi>_ek.pkl     sonraki ayın yardımcı günleri
+#       m1_<yıl>_<ay>_v<N>_<girdi izi>_iz.json    girdi izinin parçaları (neyin değiştiğini göstermek için)
+#       vardiya_plani_<yıl>_<ay>_v<N>_<girdi izi>.xlsx   (main.py yazar)
+#   Koşu zamanı log dosyasının adındaki zamandır (loglar/m1_<yıl>_<ay>_<koşu zamanı>.log).
+#   Versiyonlar ay klasörünün altındaki BÜTÜN alt klasörlerde aranır: eski kayıtlar elle
+#   ciktilar/<yıl>_<ay>/eski/ gibi bir klasöre konursa onlar da sayılır.
 #
 # CANLI İÇİN NOT
 #   - Versiyon numarası bir kez verildi mi bir daha verilmez: versiyon silinse bile numara geri
@@ -35,8 +42,10 @@ log = logging.getLogger(__name__)
 
 # Kayıt dosyasının adı: m1_2026_12_v2_a3f9c1b2d4.pkl  (_ek.pkl ve _iz.json bu desene uymaz)
 KAYIT_ADI = re.compile(r"^m1_(\d{4})_(\d{2})_v(\d+)_([0-9a-f]+)\.pkl$")
+# Bütün kayıtların kök klasörü (çalışılan klasöre göre)
+CIKTI_KLASORU = 'ciktilar'
 # Her ay için verilmiş en büyük versiyon numarası (silinen versiyonun numarası tekrar verilmesin)
-VERSIYON_SAYACI = 'm1_versiyon_sayaci.json'
+VERSIYON_SAYACI = os.path.join(CIKTI_KLASORU, 'm1_versiyon_sayaci.json')
 
 
 def _dosya_adi(yil, ay, versiyon, iz):
@@ -44,14 +53,21 @@ def _dosya_adi(yil, ay, versiyon, iz):
     return f"m1_{yil}_{ay:02d}_v{versiyon}_{iz}.pkl"
 
 
+def _ay_klasoru(yil, ay):
+    """ciktilar/<yıl>_<ay>"""
+    return os.path.join(CIKTI_KLASORU, f"{yil}_{ay:02d}")
+
+
 def _versiyonlar(yil, ay):
-    """Çalışılan klasördeki o ayın kayıtları → [(versiyon, iz, dosya adı), ...] versiyona göre sıralı"""
+    """Ay klasörünün altındaki o ayın kayıtları → [(versiyon, iz, dosya yolu), ...] versiyona göre sıralı"""
     versiyonlar = []
-    for dosya_adi in os.listdir('.'):
-        eslesme = KAYIT_ADI.match(dosya_adi)
-        # Başka ayın ya da yılın kaydı atlanır
-        if eslesme and int(eslesme.group(1)) == yil and int(eslesme.group(2)) == ay:
-            versiyonlar.append((int(eslesme.group(3)), eslesme.group(4), dosya_adi))
+    # Ay klasörünün bütün alt klasörleri gezilir (klasör yoksa döngü boş geçer)
+    for klasor, _, dosya_adlari in os.walk(_ay_klasoru(yil, ay)):
+        for dosya_adi in dosya_adlari:
+            eslesme = KAYIT_ADI.match(dosya_adi)
+            # Başka ayın ya da yılın kaydı atlanır
+            if eslesme and int(eslesme.group(1)) == yil and int(eslesme.group(2)) == ay:
+                versiyonlar.append((int(eslesme.group(3)), eslesme.group(4), os.path.join(klasor, dosya_adi)))
     return sorted(versiyonlar)
 
 
@@ -109,9 +125,12 @@ def yeni_versiyon_no(yil, ay):
     return max(klasordeki_en_buyuk, sayactaki_en_buyuk) + 1
 
 
-def kaydi_yaz(yil, ay, versiyon, iz, parcalar, ayin_gunleri, yardimci_gunler):
-    """Yeni versiyonu üç dosyaya yazar: bu ayın günleri, yardımcı günler, iz parçaları."""
-    dosya_adi = _dosya_adi(yil, ay, versiyon, iz)
+def kaydi_yaz(yil, ay, versiyon, iz, parcalar, ayin_gunleri, yardimci_gunler, kosu_zamani):
+    """Yeni versiyonu kendi klasörüne (v<N>_<iz>_<koşu zamanı>) üç dosya olarak yazar:
+    bu ayın günleri, yardımcı günler, iz parçaları."""
+    klasor = os.path.join(_ay_klasoru(yil, ay), f"v{versiyon}_{iz}_{kosu_zamani}")
+    os.makedirs(klasor, exist_ok=True)
+    dosya_adi = os.path.join(klasor, _dosya_adi(yil, ay, versiyon, iz))
     ek_dosya = dosya_adi.replace('.pkl', '_ek.pkl')
     with open(dosya_adi, 'wb') as dosya:
         pickle.dump(ayin_gunleri, dosya)
@@ -146,8 +165,13 @@ def kaydi_oku(yil, ay, versiyon):
     return ayin_gunleri, yardimci_gunler
 
 
-
-
+def kayit_klasoru(yil, ay, versiyon):
+    """Kayıtlı versiyonun klasörü (Excel bu klasöre yazılır). Versiyon yoksa hata verir."""
+    dosyalar = [dosya_yolu for numara, _, dosya_yolu in _versiyonlar(yil, ay) if numara == versiyon]
+    # İstenen versiyon klasörde yok
+    if not dosyalar:
+        raise FileNotFoundError(f"{yil}-{ay:02d} v{versiyon} kaydı bulunamadı")
+    return os.path.dirname(dosyalar[0])
 
 
 
@@ -177,6 +201,7 @@ def kaydi_oku(yil, ay, versiyon):
 # =============================================================================
 
 import hashlib                   # kısa iz kodu üretmek için
+import os                        # Excel yolunu kurmak için
 import datetime as dt            # tahmin izinin gün aralığı için
 import pandas as pd              # tahmin tablosunun gün kolonunu okumak için
 
@@ -344,8 +369,10 @@ def degisen_girdiler(eski_parcalar, parcalar):
 # KAYDET / YÜKLE  (nereye yazılacağı saklama.py'de)
 # =============================================================================
 
-def sonucu_kaydet(sonuc, yil, ay, karar, parcalar):
+def sonucu_kaydet(sonuc, yil, ay, karar, parcalar, kosu_zamani):
     """Sonucu bu ayın günleri ve sonraki ayın yardımcı günleri diye ayırıp yeni versiyon olarak saklar.
+
+    kosu_zamani ('20261222_153012', log dosyasının adındaki zaman) versiyon klasörünün adına girer.
 
     Model-2 ana kayıttaki her günü plan günü sayar; yardımcı günler o yüzden ayrı.
     Dönüş: (bu ayın sonucu, yardımcı günlerin sonucu)
@@ -353,7 +380,7 @@ def sonucu_kaydet(sonuc, yil, ay, karar, parcalar):
     ay_metni = f"{yil}-{ay:02d}"
     yardimci_gunler = {gun: deger for gun, deger in sonuc.items() if not gun.startswith(ay_metni)}
     ayin_gunleri = {gun: deger for gun, deger in sonuc.items() if gun.startswith(ay_metni)}
-    saklama.kaydi_yaz(yil, ay, karar['versiyon'], karar['iz'], parcalar, ayin_gunleri, yardimci_gunler)
+    saklama.kaydi_yaz(yil, ay, karar['versiyon'], karar['iz'], parcalar, ayin_gunleri, yardimci_gunler, kosu_zamani)
     return ayin_gunleri, yardimci_gunler
 
 
@@ -363,17 +390,10 @@ def sonucu_yukle(yil, ay, karar):
 
 
 def excel_adi(yil, ay, karar):
-    """Excel adı kayıtla aynı versiyonu ve izi taşır: vardiya_plani_<yıl>_<ay>_v<N>_<girdi izi>.xlsx"""
-    return f"vardiya_plani_{yil}_{ay:02d}_v{karar['versiyon']}_{karar['iz']}.xlsx"
-
-
-
-
-
-
-        # 5) kayıt kararı: bu ay için kayıt var mı, girdiler herhangi bir versiyonla aynı mı?
-        girdi_izi, iz_parcalari = kayit.girdi_izi(config, yil, ay, df_forecast, df_aht, vardiya_tablolari,
-                                                  devrik, gece_vardiyalari)
+    """Excel'in yolu: versiyonun klasöründe vardiya_plani_<yıl>_<ay>_v<N>_<girdi izi>.xlsx.
+    Kayıttan SONRA çağrılır (klasör kayıtla açılır)."""
+    dosya_adi = f"vardiya_plani_{yil}_{ay:02d}_v{karar['versiyon']}_{karar['iz']}.xlsx"
+    return os.path.join(saklama.kayit_klasoru(yil, ay, karar['versiyon']), dosya_adi)
 
 
 
@@ -381,17 +401,15 @@ def excel_adi(yil, ay, karar):
 
 
 
+    kosu_zamani = kosu_kodu[-15:]       # 'm1_2026_12_20261222_153012' → '20261222_153012' (çıktı klasörünün adına girer)
 
-# %% [HÜCRE 6] — Çöz (girdiler herhangi bir versiyonla aynıysa o kayıtlı çıktıyı yükle)
-GIRDI_IZI, IZ_PARCALARI = kayit.girdi_izi(CONFIG, YIL, AY, df_forecast, df_aht, vardiya_tablolari,
-                                          DEVRIK, GECE_VARDIYALARI)
-KARAR = kayit.kayit_karari(YIL, AY, GIRDI_IZI, IZ_PARCALARI)
-log.info(KARAR['mesaj'])
-if KARAR['karar'] == 'ayni':
-    kayitli = kayit.sonucu_yukle(YIL, AY, KARAR)
-else:
-    sonuc = aylik_cozum.ayi_coz(YIL, AY, df_forecast, vardiya_tablolari, config=CONFIG,
-                                kuyruk_listesi=KUYRUKLAR, onceki_ay_son_gun=ONCEKI_AY_SON_GUN,
-                                verbose=True, devrik=DEVRIK)
-    kayitli = kayit.sonucu_kaydet(sonuc, YIL, AY, KARAR, IZ_PARCALARI)
-results, results_ek = kayitli          # results: bu ayın günleri · results_ek: sonraki ayın yardımcı günleri
+
+                kayitli = kayit.sonucu_kaydet(cozulen, yil, ay, karar, iz_parcalari, kosu_zamani)
+
+
+
+
+    kayitli = kayit.sonucu_kaydet(sonuc, YIL, AY, KARAR, IZ_PARCALARI, LOG_DOSYASI[:-4][-15:])   # klasör adına log zamanı
+
+
+

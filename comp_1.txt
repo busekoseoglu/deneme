@@ -1,237 +1,424 @@
 # =============================================================================
-# KAYIT — bir ayın çözümü daha önce yapıldı mı, girdiler aynı mı?
+# SAKLAMA — run sonuçlarının ve girdilerinin nereye, nasıl yazılıp okunduğu
 # =============================================================================
-# Girdi hash'ini hesaplar ve modelin çalışıp çalışmayacağına karar verir. Sonucun NEREYE
-# yazıldığını bilmez: yazma / okuma saklama.py'de (canlıda değişecek tek dosya o).
+# Model-1'in depolamayı bilen TEK dosyası. Yerelde ciktilar/ klasörüne CSV tabloları yazar.
+# Her CSV, canlıda bir veri tabanı tablosunun karşılığıdır: canlı ekip "dosyaya yaz" yerine
+# "tabloya yaz" der (tabloya yıl, ay, versiyon kolonları eklenir).
 #
-# KARAR (kayit_karari)
-#   o ay için kayıt yok                         → 'yeni'     model çalışır, yeni versiyon saklanır
-#   HERHANGİ bir versiyonun girdi hash'i aynı   → 'ayni'     model ÇALIŞMAZ, o versiyon gösterilir
-#   hiçbir versiyonun girdi hash'i aynı değil   → 'degisti'  model çalışır, yeni versiyon saklanır
-#   Yeni versiyon numarası = o ay şimdiye kadar verilmiş en büyük numara + 1 (silinen numara
-#   tekrar verilmez, saklama.yeni_versiyon_no).
+# DOSYADAKİ ÜÇ GRUP
+#   1 · ARAYÜZ — kayit.py ve main.py bunları çağırır. Canlıda ADI, GİRDİSİ ve DÖNÜŞÜ aynı kalır,
+#       İÇİ yeniden yazılır:
+#         versiyonlari_getir(yil, ay)              → o ayın bütün versiyonları [{versiyon, girdi_hash, girdi_hashleri}, ...]
+#         yeni_versiyon_no(yil, ay)                → verilecek yeni versiyon numarası (tekrar verilmez)
+#         kaydi_yaz(yil, ay, versiyon, girdi_hash, girdi_hashleri,
+#                   ayin_gunleri, yardimci_gunler,
+#                   girdiler, run_id)              → yeni versiyonu yazar (girdiler + sonuç + versiyon satırı)
+#         kaydi_oku(yil, ay, versiyon)             → (ayin_gunleri, yardimci_gunler)
+#         kayit_klasoru(yil, ay, versiyon)         → versiyonun klasörü (yalnız Excel için)
+#         ay_kilidi_al(yil, ay, run_id)            → kilit alındıysa None (True DEĞİL), ay kilitliyse tutan run'ın run_id'si
+#         ay_kilidini_birak(yil, ay)               → kilidi kaldırır
+#   2 · DOSYA YARDIMCILARI — adı _ ile başlayanlar ve CIKTI_KLASORU / VERSIYON_SAYACI. Yalnız bugünkü
+#       dosya kaydına aittir; canlıda kayıt veri tabanına yazılınca SİLİNEBİLİR.
+#   3 · TABLO DÖNÜŞÜMÜ — tablolara_cevir / sonuca_cevir ve yardımcıları. Canlıda DOKUNULMAZ, çağrılır.
 #
-# GİRDİ HASH'İ = yalnız MODELİN KULLANDIĞI verinin özeti:
-#   tahmin  → tarih kolonları + kuyruk ve alt kuyruk çağrı kolonları, ayın 1'i … son haftanın
-#             Pazar'ı + 1 gün (ertesi gün bakışı) arasındaki satırlar
-#   AHT     → yalnız config kuyruklarının (actual_name) satırları
-#   vardiya tabloları (vardiya kolonları + available_days) · config'in her bölümü
-#   önceki aydan yalnız modelin kullandığı: devrik hafta + ayın 1'ine gece sarkanı
-#   Her girdinin ayrı hash'i (girdi_hashleri) de tutulur: değişince HANGİ girdinin değiştiği söylenir.
-#   Model KODU hash'e girmez (canlıda kod sabit).
-#   Bu veri (girdiler) versiyonla birlikte SAKLANIR: girdi_hash_hesapla onu da döndürür, sonucu_kaydet
-#   saklama.kaydi_yaz'a verir (girdi_tahmin.csv, girdi_aht.csv, ...). Hash saklanan verinin aynısından hesaplanır.
+# YERELDE KLASÖR YAPISI (çalışılan klasörün altında)
+#   ciktilar/m1_versiyon_sayaci.json        her ay için verilmiş en büyük versiyon {"2026-12": 3}
+#   ciktilar/<yıl>_<ay>/calisiyor.kilit     run sürerken var (ay kilidi)
+#   ciktilar/<yıl>_<ay>/v<N>_<girdi hash'i>_<run zamanı>/     ← bir versiyon = bir klasör
+#       versiyon.csv            1 satır: yil, ay, versiyon, girdi_hash, girdi_hashleri, run_id, kayit_zamani
+#       girdi_tahmin.csv        modelin kullandığı tahmin verisi (hash'e giren satır ve kolonlar)
+#       girdi_aht.csv           modelin kullandığı AHT satırları (config kuyrukları)
+#       girdi_vardiya.csv       kuyrukların vardiya tabloları (kuyruk kolonu eklenir)
+#       girdi_devrik.csv        önceki aydan devreden ilk hafta (ay Salı-Cuma başlıyorsa dolu)
+#       girdi_gece.csv          önceki ayın son gecesinden ayın 1'ine sarkan vardiyalar
+#       sonuc_ozet.csv          ┐
+#       sonuc_slotlar.csv       │ model sonucu, 4 tablo (aşağıda TABLO DÖNÜŞÜMÜ)
+#       sonuc_vardiyalar.csv    │
+#       sonuc_configler.csv     ┘ run'ın bütün parametreleri (config)
+#       m1_<yıl>_<ay>_v<N>_<hash>.pkl / _ek.pkl sonucun pickle yedeği (Model-2 bugün bunu okur)
+#       vardiya_plani_....xlsx  Excel (main.py yazar)
+#   Run zamanı = log dosyasının adındaki zaman (loglar/<run_id>.log).
+#   Bir klasör, içinde versiyon.csv varsa versiyon sayılır. versiyon.csv EN SON yazılır: kayıt yarıda
+#   kalırsa yarım klasör versiyon sayılmaz. Bir versiyonu silmek = klasörünü silmek.
+#
+# CANLI İÇİN NOT
+#   - Versiyon numarası tekrar verilmez (versiyon silinse bile): veri tabanında sequence ile karşılanır;
+#     (yıl, ay, versiyon) tekil tutulmalı.
+#   - Aynı ay aynı anda iki kez çalıştırılamaz (ay kilidi, dosyanın sonunda). Kilidin nasıl tutulacağı
+#     ve sunucu çökerse ne zaman ölü sayılacağı CANLI EKİBİN kararı.
+#   - Girdi tabloları yalnız YAZILIR, Model-1 onları geri okumaz: "bu versiyon hangi veriyle çalıştı"
+#     sorusunun cevabı içindir.
 # =============================================================================
 
-import hashlib                   # kısa hash üretmek için
-import os                        # Excel yolunu kurmak için
-import datetime as dt            # tahminin kullanılan gün aralığı için
-import pandas as pd              # tahmin tablosunun gün kolonunu okumak için
+import ast                       # config metnini geri sözlüğe çevirmek için
+import datetime as dt            # versiyon satırına kayıt zamanı yazmak için
+import itertools                 # tablo satırlarına sıra numarası vermek için
+import json                      # girdi hash'lerini ve sayacı metin olarak yazmak için
+import logging                   # mesajları log'a yazmak için
+import numbers                   # değerin tam sayı / ondalık olduğunu anlamak için
+import os                        # klasör açmak, klasördeki dosyaları gezmek için
+import pickle                    # sonucun pickle yedeği (Model-2) için
+import re                        # saat anahtarını ('09:30') tanımak için
 
-import saklama
-from aylik_cozum import ayin_haftalari
+import pandas as pd              # tablolar
 
+log = logging.getLogger(__name__)
 
-# Girdilerin ekranda görünen Türkçe adları (değişen girdiyi göstermek için)
-GIRDI_ADLARI = {'tahmin': 'çağrı tahmini', 'aht': 'AHT', 'vardiya': 'vardiya tabloları',
-                'devrik_hafta': 'devrik hafta', 'gece_sarkani': 'gece sarkanı'}
-
-
-# =============================================================================
-# HASH ÜRETME
-# =============================================================================
-
-def sirali_metin(deger):
-    """Sözlük / liste / demeti anahtar tipinden bağımsız, sıralı ve kararlı bir metne çevirir.
-
-    Aynı değer her zaman aynı metni verir → hash'i de aynı olur.
-    """
-    if isinstance(deger, dict):
-        # Anahtarlar metin olarak sıralanır (sayı ve metin anahtarlar karışık olabilir)
-        return "{" + ",".join(f"{anahtar!s}:{sirali_metin(icerik)}"
-                              for anahtar, icerik in sorted(deger.items(), key=lambda cift: str(cift[0]))) + "}"
-    if isinstance(deger, (list, tuple, set)):
-        elemanlar = [sirali_metin(eleman) for eleman in deger]
-        # Kümenin sırası belli değil → sıralanır; liste ve demetin sırası korunur
-        return "[" + ",".join(sorted(elemanlar) if isinstance(deger, set) else elemanlar) + "]"
-    return repr(deger)
-
-
-def kisa_hash(metin):
-    """Metnin 10 karakterlik hash'i (md5'in ilk 10 karakteri)"""
-    return hashlib.md5(metin.encode()).hexdigest()[:10]
-
-
-def tablo_hash(tablo, kolonlar):
-    """Tablonun YALNIZ verilen kolonlarının içerik hash'i. Satır sırasından bağımsız.
-
-    Modelin okumadığı kolon değişirse hash değişmez (boşuna yeniden çalışmasın).
-    Sayılar 6 basamağa yuvarlanır (42.7 ile 42.70000001 aynı sayılır). Tablo yoksa 'yok'.
-    """
-    if tablo is None:
-        return 'yok'
-    kullanilan_kolonlar = [kolon for kolon in kolonlar if kolon in tablo.columns]
-    satirlar = tablo[kullanilan_kolonlar].to_csv(index=False, float_format='%.6f').splitlines()
-    return kisa_hash("\n".join(sorted(satirlar)))      # sıralı satırlar → satır sırası önemsiz
-
-
-def tahmin_kolonlari(config, df_forecast):
-    """Tahmin tablosundan modelin okuduğu kolonlar (yarim_saatlik_cagri_tablosu ile aynı kural):
-    tarih kolonları + her kuyruğun çağrı kolonu + alt kuyrukların bulunan çağrı kolonu."""
-    forecast_kolonlari = config['genel']['forecast_cols']
-    kolonlar = [forecast_kolonlari['datetime'], forecast_kolonlari['date']]
-    # Kuyruk toplam çağrı kolonu (config'te yazılmamışsa '<KUYRUK>_NOF_CALL')
-    for kuyruk in config:
-        if kuyruk != 'genel':
-            kolonlar.append(config[kuyruk].get('forecast_col', f"{kuyruk.upper()}_NOF_CALL"))
-    # Alt kuyruk kolonu: üç olası addan tabloda ilk bulunan
-    for kuyrugun_ahtleri in (config['genel'].get('sub_queues') or {}).values():
-        for alt_kuyruk in kuyrugun_ahtleri.get('queues', []):
-            for aday_kolon in [f"{alt_kuyruk}_NOF_CALL", f"{alt_kuyruk}_nof_call", alt_kuyruk]:
-                if aday_kolon in df_forecast.columns:
-                    kolonlar.append(aday_kolon)
-                    break                              # ilk bulunan yeter
-    return kolonlar
-
-
-def tahminin_kullanilan_gunleri(config, df_forecast, yil, ay):
-    """Tahmin tablosunun modelin baktığı günleri: ayın 1'i … son haftanın Pazar'ı + 1 gün.
-
-    Son haftanın Pazar'ına kadar sonraki ayın günleri de çözülür (ayin_haftalari); +1 gün
-    o Pazar'ın ertesi gün bakışı için.
-    """
-    ilk_gun = dt.date(yil, ay, 1)
-    son_gun = dt.date.fromisoformat(ayin_haftalari(yil, ay)[-1][1][-1]) + dt.timedelta(days=1)
-    gunler = pd.to_datetime(df_forecast[config['genel']['forecast_cols']['date']], dayfirst=True).dt.date
-    return df_forecast[(gunler >= ilk_gun) & (gunler <= son_gun)]
-
-
-def girdi_hash_hesapla(config, yil, ay, df_forecast, df_aht, vardiya_tablolari, devrik, gece_vardiyalari):
-    """Bir run'ın, modelin KULLANDIĞI bütün girdilerinin hash'i. Dönüş: (girdi_hash, girdi_hashleri, girdiler)
-
-    girdiler       = modelin kullandığı veri (aşağıda 1. adım). Versiyonla birlikte saklanır
-                     (saklama.kaydi_yaz → girdi_*.csv). Hash BU veriden hesaplanır: saklanan girdi ile hash hep tutarlı.
-    girdi_hashleri = {girdi adı: kısa hash}, her girdinin ayrı hash'i; değişince hangisinin değiştiği söylenir.
-    girdi_hash     = girdi_hashleri'nin birleşiminden tek kısa hash; "girdiler aynı mı" kararı buna bakar.
-    Önceki ay tablosu hash'e ve kayda girmez: ondan modelin kullandığı devrik hafta ve gece sarkanı girer.
-    """
-    # 1) Modelin kullandığı veri (kayda bu girer)
-    tahmin = None
-    # Tahminden yalnız modelin baktığı günler ve kolonlar
-    if df_forecast is not None:
-        tahmin = tahminin_kullanilan_gunleri(config, df_forecast, yil, ay)
-        tahmin = tahmin[[kolon for kolon in tahmin_kolonlari(config, df_forecast) if kolon in tahmin.columns]]
-    aht = None
-    # AHT'den yalnız config kuyruklarının satırları ve modelin okuduğu 4 kolon
-    if df_aht is not None:
-        kuyruk_adlari = [config[kuyruk].get('actual_name') for kuyruk in config if kuyruk != 'genel']
-        aht = df_aht[df_aht['line_based_main_group'].isin(kuyruk_adlari)]
-        aht = aht[[kolon for kolon in ['line_based_main_group', 'sub_queue', 'saat', 'weighted_avg_aht']
-                   if kolon in aht.columns]]
-    # Vardiya tablolarından modelin okuduğu kolonlar (vardiya adı, saatler, şirket, açık günler)
-    vardiya_kolonlari = list(config['genel']['shift_columns'].values()) + ['available_days']
-    vardiya = {kuyruk: tablo[[kolon for kolon in vardiya_kolonlari if kolon in tablo.columns]]
-               for kuyruk, tablo in vardiya_tablolari.items()}
-    girdiler = {'tahmin': tahmin, 'aht': aht, 'vardiya': vardiya, 'devrik': devrik, 'gece': gece_vardiyalari}
-
-    # 2) Her girdinin hash'i — 1. adımdaki verinin aynısından
-    girdi_hashleri = {
-        'tahmin': tablo_hash(tahmin, list(tahmin.columns) if tahmin is not None else []),
-        'aht': tablo_hash(aht, list(aht.columns) if aht is not None else []),
-        'vardiya': kisa_hash("|".join(f"{kuyruk}:{tablo_hash(tablo, list(tablo.columns))}"
-                                      for kuyruk, tablo in sorted(vardiya.items()))),
-        'devrik_hafta': kisa_hash(sirali_metin(devrik or {})),
-        'gece_sarkani': kisa_hash(sirali_metin(gece_vardiyalari)),
-    }
-    # Config her bölümüyle ayrı girdi: 'config:kitle' değiştiyse kitle config'i değişmiştir.
-    # 'sub_queues' (AHT'den doldurulur) hariç: AHT zaten kendi hash'inde.
-    for bolum, bolum_config in config.items():
-        if bolum == 'genel':
-            bolum_config = {anahtar: deger for anahtar, deger in bolum_config.items() if anahtar != 'sub_queues'}
-        girdi_hashleri[f"config:{bolum}"] = kisa_hash(sirali_metin(bolum_config))
-
-    # 3) Tek hash: her girdinin hash'i, adıyla birlikte, ad sırasıyla birleştirilir
-    girdi_hash = kisa_hash("|".join(f"{ad}={girdi_hashleri[ad]}" for ad in sorted(girdi_hashleri)))
-    return girdi_hash, girdi_hashleri, girdiler
+# Bütün kayıtların kök klasörü (çalışılan klasöre göre)
+CIKTI_KLASORU = 'ciktilar'
+# Her ay için verilmiş en büyük versiyon numarası (silinen versiyonun numarası tekrar verilmesin)
+VERSIYON_SAYACI = os.path.join(CIKTI_KLASORU, 'm1_versiyon_sayaci.json')
 
 
 # =============================================================================
-# KARAR
+# DOSYA YARDIMCILARI (grup 2) — canlıda silinebilir
 # =============================================================================
 
-def kayit_karari(yil, ay, girdi_hash, girdi_hashleri):
-    """Bu ay için model çalışsın mı, çalışmasın mı?
+def _ay_klasoru(yil, ay):
+    """ciktilar/<yıl>_<ay>"""
+    return os.path.join(CIKTI_KLASORU, f"{yil}_{ay:02d}")
 
-    Dönüş: {'karar': 'yeni' | 'ayni' | 'degisti', 'versiyon': N, 'girdi_hash': girdi hash'i, 'mesaj': ekran metni}
-    'ayni' → N bu girdilerle çalışmış kayıtlı versiyon, okunacak (son versiyon olmayabilir).
-    'yeni' / 'degisti' → N yeni versiyon (daha önce hiç verilmemiş numara), model çalışacak.
+
+def _tablo_yaz(klasor, ad, tablo):
+    """Bir tabloyu klasöre <ad>.csv olarak yazar. CANLIDA: aynı tabloyu veri tabanındaki <ad> tablosuna
+    yıl, ay, versiyon kolonlarıyla ekle."""
+    tablo.to_csv(os.path.join(klasor, f"{ad}.csv"), index=False)
+
+
+def _tablo_oku(klasor, ad):
+    """<ad>.csv'yi okur. Bütün kolonlar METİN okunur (tipler sonuç tablolarında 'tip' kolonunda saklı)."""
+    return pd.read_csv(os.path.join(klasor, f"{ad}.csv"), dtype=str, keep_default_na=False)
+
+
+def _versiyon_klasorleri(yil, ay):
+    """Ay klasöründeki versiyonlar → [(versiyon satırı sözlüğü, klasör yolu), ...] versiyona göre sıralı.
+
+    İçinde versiyon.csv olan her alt klasör bir versiyondur (eski, yalnız pickle'lı klasörler sayılmaz).
     """
+    bulunanlar = []
+    # Ay klasörünün bütün alt klasörleri gezilir (klasör yoksa döngü boş geçer)
+    for klasor, _, dosya_adlari in os.walk(_ay_klasoru(yil, ay)):
+        # versiyon.csv yoksa bu klasör versiyon değil (ör. yarım kalmış kayıt)
+        if 'versiyon.csv' in dosya_adlari:
+            versiyon_satiri = _tablo_oku(klasor, 'versiyon').iloc[0].to_dict()
+            bulunanlar.append((versiyon_satiri, klasor))
+    return sorted(bulunanlar, key=lambda bulunan: int(bulunan[0]['versiyon']))
+
+
+def _versiyon_klasoru(yil, ay, versiyon):
+    """Bir versiyonun klasörü. Versiyon yoksa hata verir."""
+    klasorler = [klasor for satir, klasor in _versiyon_klasorleri(yil, ay) if int(satir['versiyon']) == versiyon]
+    # İstenen versiyon yok (silinmiş ya da hiç yazılmamış)
+    if not klasorler:
+        raise FileNotFoundError(f"{yil}-{ay:02d} v{versiyon} kaydı bulunamadı")
+    return klasorler[0]
+
+
+def _sayaci_oku():
+    """Versiyon sayacı → {'2026-12': 3, ...} (dosya yoksa boş)"""
+    # Sayaç dosyası henüz oluşmamış
+    if not os.path.exists(VERSIYON_SAYACI):
+        return {}
+    with open(VERSIYON_SAYACI) as dosya:
+        return json.load(dosya)
+
+
+def _model2_pickle_yaz(klasor, yil, ay, versiyon, girdi_hash, ayin_gunleri, yardimci_gunler):
+    """Sonucun pickle yedeği: m1_<yıl>_<ay>_v<N>_<girdi_hash>.pkl (bu ayın günleri) + _ek.pkl (yardımcı günler).
+
+    Model-2 bugün bu dosyayı okuyor; Model-2 sonuç tablolarına geçince kaldırılabilir.
+    Model-1 bu dosyayı GERİ OKUMAZ (kaydi_oku tablolardan okur).
+    """
+    pickle_adi = os.path.join(klasor, f"m1_{yil}_{ay:02d}_v{versiyon}_{girdi_hash}.pkl")
+    with open(pickle_adi, 'wb') as dosya:
+        pickle.dump(ayin_gunleri, dosya)
+    with open(pickle_adi.replace('.pkl', '_ek.pkl'), 'wb') as dosya:
+        pickle.dump(yardimci_gunler, dosya)
+
+
+# =============================================================================
+# GİRDİ TABLOLARI — modelin kullandığı veri, versiyonla birlikte saklanır
+# =============================================================================
+# kayit.girdi_hash_hesapla hash'i hesaplarken kullandığı veriyi 'girdiler' sözlüğü olarak verir:
+#   {'tahmin': tablo, 'aht': tablo, 'vardiya': {kuyruk: tablo}, 'devrik': sözlük ya da None,
+#    'gece': {kuyruk: [(başlangıç, bitiş, şirket, kişi), ...]}}
+# Burada hepsi düz tabloya çevrilir. Hash ile saklanan girdi AYNI veriden çıktığı için
+# "bu versiyon bu veriyle çalıştı" her zaman doğrudur.
+
+def girdileri_tablolara_cevir(girdiler):
+    """'girdiler' sözlüğü → {'girdi_tahmin', 'girdi_aht', 'girdi_vardiya', 'girdi_devrik', 'girdi_gece'} tabloları."""
+    # Tahmin ve AHT zaten tablo (girdi_hash_hesapla'nın süzdüğü satır ve kolonlar); yoksa boş tablo
+    tahmin = girdiler['tahmin'] if girdiler['tahmin'] is not None else pd.DataFrame()
+    aht = girdiler['aht'] if girdiler['aht'] is not None else pd.DataFrame()
+
+    # Vardiya: her kuyruğun tablosu alt alta, başına kuyruk kolonu eklenerek
+    vardiya = pd.concat([tablo.assign(kuyruk=kuyruk)[['kuyruk', *tablo.columns]]
+                         for kuyruk, tablo in sorted(girdiler['vardiya'].items())], ignore_index=True)
+
+    # Devrik: her kuyruğun her devreden vardiyası bir satır (ay Cumartesi-Pazartesi başlıyorsa devrik yok → boş)
+    devrik_satirlari = []
+    for kuyruk, bilgi in (girdiler['devrik'] or {}).items():
+        for (baslangic, bitis), kisi in bilgi['vardiya'].items():
+            devrik_satirlari.append({'kuyruk': kuyruk, 'kaynak_gun': bilgi['kaynak_gun'],
+                                     'gunler': ','.join(bilgi['gunler']),       # devrik haftanın günleri
+                                     'baslangic': baslangic, 'bitis': bitis, 'kisi': kisi})
+    devrik = pd.DataFrame(devrik_satirlari, columns=['kuyruk', 'kaynak_gun', 'gunler', 'baslangic', 'bitis', 'kisi'])
+
+    # Gece sarkanı: her kuyruğun her sarkan vardiyası bir satır (elle girilen outsource dahil)
+    gece_satirlari = [{'kuyruk': kuyruk, 'baslangic': baslangic, 'bitis': bitis, 'sirket': sirket, 'kisi': kisi}
+                      for kuyruk, vardiyalar in girdiler['gece'].items()
+                      for baslangic, bitis, sirket, kisi in vardiyalar]
+    gece = pd.DataFrame(gece_satirlari, columns=['kuyruk', 'baslangic', 'bitis', 'sirket', 'kisi'])
+
+    return {'girdi_tahmin': tahmin, 'girdi_aht': aht, 'girdi_vardiya': vardiya,
+            'girdi_devrik': devrik, 'girdi_gece': gece}
+
+
+# =============================================================================
+# ARAYÜZ (grup 1) — canlıda içi yeniden yazılır
+# =============================================================================
+
+def versiyonlari_getir(yil, ay):
+    """O ayın bütün versiyonları, eskiden yeniye: [{'versiyon': N, 'girdi_hash': ..., 'girdi_hashleri': {girdi: hash} ya da None}, ...].
+
+    Yerelde: her versiyon klasörünün versiyon.csv'sinden okunur.
+    CANLIDA: versiyon tablosundan "WHERE yil = ? AND ay = ? ORDER BY versiyon" ile.
+    Hiç kayıt yoksa boş liste. 'girdi_hashleri' boşsa None (hangi girdinin değiştiği söylenemez, karar yine doğru verilir).
+    """
+    kayitlar = []
+    for versiyon_satiri, _ in _versiyon_klasorleri(yil, ay):
+        girdi_hashleri_metni = versiyon_satiri['girdi_hashleri']        # json metni → sözlük
+        kayitlar.append({'versiyon': int(versiyon_satiri['versiyon']), 'girdi_hash': versiyon_satiri['girdi_hash'],
+                         'girdi_hashleri': json.loads(girdi_hashleri_metni) if girdi_hashleri_metni else None})
+    return kayitlar
+
+
+def yeni_versiyon_no(yil, ay):
+    """O ay için verilecek yeni versiyon: şimdiye kadar verilmiş en büyük numara + 1.
+
+    Sayaç ile klasördeki versiyonların büyüğü alınır → versiyon silinse de numara tekrar verilmez.
+    CANLIDA: sequence.
+    """
+    klasordeki_en_buyuk = max([int(satir['versiyon']) for satir, _ in _versiyon_klasorleri(yil, ay)], default=0)
+    sayactaki_en_buyuk = _sayaci_oku().get(f"{yil}-{ay:02d}", 0)
+    return max(klasordeki_en_buyuk, sayactaki_en_buyuk) + 1
+
+
+def kaydi_yaz(yil, ay, versiyon, girdi_hash, girdi_hashleri, ayin_gunleri, yardimci_gunler, girdiler, run_id):
+    """Yeni versiyonu kendi klasörüne yazar: girdi tabloları, sonuç tabloları, pickle yedeği, versiyon satırı.
+
+    Klasör: ciktilar/<yıl>_<ay>/v<N>_<girdi_hash>_<run zamanı>/  (run zamanı = run_id'nin son 15 karakteri,
+    'm1_2026_12_20261222_153012' → '20261222_153012'; log dosyasıyla eşleşir).
+    CANLIDA: aynı tablolar veri tabanına (yıl, ay, versiyon kolonlarıyla) eklenir.
+    """
+    klasor = os.path.join(_ay_klasoru(yil, ay), f"v{versiyon}_{girdi_hash}_{run_id[-15:]}")
+    os.makedirs(klasor, exist_ok=True)
+
+    # 1) Girdi tabloları: modelin bu versiyonda kullandığı veri → girdi_tahmin.csv, girdi_aht.csv, ...
+    for ad, tablo in girdileri_tablolara_cevir(girdiler).items():
+        _tablo_yaz(klasor, ad, tablo)
+
+    # 2) Sonuç tabloları: model sonucu 4 tabloya çevrilir → sonuc_ozet.csv, sonuc_slotlar.csv,
+    #    sonuc_vardiyalar.csv, sonuc_configler.csv
+    for ad, tablo in tablolara_cevir(ayin_gunleri, yardimci_gunler).items():
+        _tablo_yaz(klasor, f"sonuc_{ad}", tablo)
+
+    # 3) Pickle yedeği (Model-2 bugün bunu okuyor)
+    _model2_pickle_yaz(klasor, yil, ay, versiyon, girdi_hash, ayin_gunleri, yardimci_gunler)
+
+    # 4) Sayaç: verilen numara işlenir (versiyon silinse de numara geri gelmesin)
+    sayac = _sayaci_oku()
     ay_metni = f"{yil}-{ay:02d}"
-    versiyonlar = saklama.versiyonlari_getir(yil, ay)
-    # Bu ay için hiç kayıt yok → ilk run
-    if not versiyonlar:
-        yeni_versiyon = saklama.yeni_versiyon_no(yil, ay)
-        return {'karar': 'yeni', 'versiyon': yeni_versiyon, 'girdi_hash': girdi_hash,
-                'mesaj': f"▶ {ay_metni}: kayıt yok → model çalışacak (v{yeni_versiyon})"}
-    son_kayit = versiyonlar[-1]
-    son_versiyon = son_kayit['versiyon']
-    ayni_hashliler = [kayit for kayit in versiyonlar if kayit['girdi_hash'] == girdi_hash]
-    # Bu girdilerle daha önce çalışılmış (hangi versiyon olursa olsun) → modeli tekrar çalıştırma, en yenisini göster
-    if ayni_hashliler:
-        bulunan = ayni_hashliler[-1]['versiyon']
-        son_notu = f" (son versiyon v{son_versiyon})" if bulunan != son_versiyon else ""
-        return {'karar': 'ayni', 'versiyon': bulunan, 'girdi_hash': girdi_hash,
-                'mesaj': f"▶ {ay_metni}: girdiler v{bulunan} ile aynı → model çalışmayacak, "
-                         f"v{bulunan} gösteriliyor{son_notu}"}
-    # Girdiler yeni → yeni versiyon; eski versiyonlar silinmez, değişen girdiler son versiyona göre
-    yeni_versiyon = saklama.yeni_versiyon_no(yil, ay)
-    degisenler = degisen_girdiler(son_kayit['girdi_hashleri'], girdi_hashleri)
-    degisen_metni = ', '.join(degisenler) if degisenler is not None else "bilinmiyor (girdi hash'leri yok)"
-    return {'karar': 'degisti', 'versiyon': yeni_versiyon, 'girdi_hash': girdi_hash,
-            'mesaj': f"▶ {ay_metni}: girdiler v{son_versiyon}'den farklı [{degisen_metni}] "
-                     f"→ model çalışacak (v{yeni_versiyon})"}
+    sayac[ay_metni] = max(sayac.get(ay_metni, 0), versiyon)
+    with open(VERSIYON_SAYACI, 'w') as dosya:
+        json.dump(sayac, dosya, indent=1, sort_keys=True)
+
+    # 5) Versiyon satırı EN SON: bu dosya yazılınca klasör "versiyon" sayılır (yarım kayıt sayılmaz)
+    versiyon_satiri = pd.DataFrame([{'yil': yil, 'ay': ay, 'versiyon': versiyon, 'girdi_hash': girdi_hash,
+                                     'girdi_hashleri': json.dumps(girdi_hashleri, sort_keys=True),   # her girdinin hash'i
+                                     'run_id': run_id,
+                                     'kayit_zamani': dt.datetime.now().isoformat(timespec='seconds')}])
+    _tablo_yaz(klasor, 'versiyon', versiyon_satiri)
+    log.info(f"\nKaydedildi: {klasor} ({len(ayin_gunleri)} gün + {len(yardimci_gunler)} yardımcı gün)")
 
 
-def degisen_girdiler(eski_girdi_hashleri, girdi_hashleri):
-    """Kayıtlı versiyonla karşılaştırıp hash'i değişen girdilerin adları. Eski hash'ler yoksa None (bilinmiyor)"""
-    if eski_girdi_hashleri is None:
-        return None
-    degisenler = [ad for ad in sorted(set(girdi_hashleri) | set(eski_girdi_hashleri))
-                  if girdi_hashleri.get(ad) != eski_girdi_hashleri.get(ad)]
-    # 'config:kitle' → "kitle config'i", diğerleri Türkçe adıyla
-    return [f"{ad.split(':', 1)[1]} config'i" if ad.startswith('config:') else GIRDI_ADLARI.get(ad, ad)
-            for ad in degisenler]
+def kaydi_oku(yil, ay, versiyon):
+    """Kayıtlı versiyonun sonucunu okur → (bu ayın günleri, yardımcı günler). Versiyon yoksa hata verir.
 
-
-# =============================================================================
-# KAYDET / YÜKLE  (nereye yazılacağı saklama.py'de)
-# =============================================================================
-
-def sonucu_kaydet(sonuc, yil, ay, karar, girdi_hashleri, girdiler, run_id):
-    """Sonucu bu ayın günleri ve sonraki ayın yardımcı günleri diye ayırıp, girdilerle birlikte
-    yeni versiyon olarak saklar (nereye ve nasıl: saklama.kaydi_yaz).
-
-    girdiler : girdi_hash_hesapla'nın verdiği, modelin kullandığı veri
-    run_id   : log dosyasının adı ('m1_2026_12_20261222_153012'); versiyon satırına ve klasör adına girer
-
-    Model-2 ana kayıttaki her günü plan günü sayar; yardımcı günler o yüzden ayrı.
-    Dönüş: (bu ayın sonucu, yardımcı günlerin sonucu)
+    Yerelde: sonuc_*.csv tabloları okunur, sonuca_cevir ile sözlük geri kurulur (pickle okunmaz).
+    CANLIDA: aynı 4 tablo veri tabanından bu versiyon için okunur, sonuca_cevir'e verilir.
     """
-    ay_metni = f"{yil}-{ay:02d}"
-    yardimci_gunler = {gun: deger for gun, deger in sonuc.items() if not gun.startswith(ay_metni)}
-    ayin_gunleri = {gun: deger for gun, deger in sonuc.items() if gun.startswith(ay_metni)}
-    saklama.kaydi_yaz(yil, ay, karar['versiyon'], karar['girdi_hash'], girdi_hashleri, ayin_gunleri, yardimci_gunler,
-                      girdiler, run_id)
+    klasor = _versiyon_klasoru(yil, ay, versiyon)
+    tablolar = {ad: _tablo_oku(klasor, f"sonuc_{ad}") for ad in ('ozet', 'slotlar', 'vardiyalar', 'configler')}
+    ayin_gunleri, yardimci_gunler = sonuca_cevir(tablolar)
+    log.info(f"Kayıttan yüklendi: {klasor} ({len(ayin_gunleri)} gün + {len(yardimci_gunler)} yardımcı gün)")
     return ayin_gunleri, yardimci_gunler
 
 
-def sonucu_yukle(yil, ay, karar):
-    """Kararın gösterdiği kayıtlı versiyonu getirir → (bu ayın sonucu, yardımcı günlerin sonucu)"""
-    return saklama.kaydi_oku(yil, ay, karar['versiyon'])
+def kayit_klasoru(yil, ay, versiyon):
+    """Versiyonun klasörü (Excel bu klasöre yazılır). Canlıda Excel kalkarsa bu fonksiyon da silinir."""
+    return _versiyon_klasoru(yil, ay, versiyon)
 
 
-def excel_adi(yil, ay, karar):
-    """Excel'in yolu: versiyonun klasöründe vardiya_plani_<yıl>_<ay>_v<N>_<girdi hash'i>.xlsx.
-    Kayıttan SONRA çağrılır (klasör kayıtla açılır)."""
-    dosya_adi = f"vardiya_plani_{yil}_{ay:02d}_v{karar['versiyon']}_{karar['girdi_hash']}.xlsx"
-    return os.path.join(saklama.kayit_klasoru(yil, ay, karar['versiyon']), dosya_adi)
+# =============================================================================
+# AY KİLİDİ (grup 1) — aynı ay aynı anda iki kez çalışmasın
+# =============================================================================
+
+def _kilit_dosyasi(yil, ay):
+    """ciktilar/<yıl>_<ay>/calisiyor.kilit"""
+    return os.path.join(_ay_klasoru(yil, ay), 'calisiyor.kilit')
+
+
+def ay_kilidi_al(yil, ay, run_id):
+    """Ayı bu run'a kilitler → None. Ay zaten kilitliyse kilidi tutan run'ın run_id'si döner (kilit alınmaz)."""
+    os.makedirs(_ay_klasoru(yil, ay), exist_ok=True)
+    try:
+        # 'x' kipi: dosya varsa hata verir → iki run aynı anda bassa da yalnız biri oluşturabilir
+        with open(_kilit_dosyasi(yil, ay), 'x') as dosya:
+            dosya.write(run_id)
+        return None
+    except FileExistsError:
+        with open(_kilit_dosyasi(yil, ay)) as dosya:
+            return dosya.read()
+
+
+def ay_kilidini_birak(yil, ay):
+    """Ayın kilidini kaldırır (kilit yoksa bir şey yapmaz)."""
+    # Kilit dosyası varsa silinir
+    if os.path.exists(_kilit_dosyasi(yil, ay)):
+        os.remove(_kilit_dosyasi(yil, ay))
+
+
+# =============================================================================
+# TABLO DÖNÜŞÜMÜ (grup 3) — model sonucu ↔ sonuç tabloları
+# =============================================================================
+# Model sonucu (iç içe sözlük) ↔ dört tablo. Hem yerelde hem canlıda kullanılır:
+#   kaydi_yaz  → tablolara_cevir → sonuc_*.csv dosyalarına yazar   (canlıda: sonuç tablolarına)
+#   kaydi_oku  → sonuc_*.csv dosyalarını okur → sonuca_cevir        (canlıda: sonuç tablolarından)
+# sonuca_cevir sözlüğü AYNEN geri kurar (rapor ve Model-2 bu sözlüğü bekler).
+# Canlı ekip bu bölüme DOKUNMAZ; yalnız çağırır.
+#
+# Tablolar (hepsinde: sira, gun, kuyruk, yardimci_gun, alan, ..., deger, tip):
+#   ozet        tek değerler            alan='mip_info/total_kisi'                 deger='412'
+#   slotlar     yarım saatlik değerler  alan='calls_by_slot', slot='09:30'         deger='41.5'
+#   vardiyalar  vardiya değerleri       alan='mip_info/assignments', vardiya='I3'  deger='12'
+#               (shift_coverage'da alt_alan='start' / 'end' / 'company' ...)
+#   configler   config_no, metin        run config'i bir kez (her güne kopyalanmaz)
+# deger metin olarak, tip ('int', 'float', 'str', ...) ayrı kolonda tutulur → değer birebir geri gelir.
+# sira: satırların orijinal sırası (veri tabanı sırayı korumaz; sözlüklerin sırası buna göre kurulur).
+# =============================================================================
+
+SAAT_ANAHTARI = re.compile(r"^\d\d:\d\d$")                  # '09:30' → slotlar tablosu
+VARDIYA_ALANLARI = ('assignments', 'shift_coverage')        # anahtarları vardiya adı olan alanlar
+
+
+def _metne_cevir(deger):
+    """Tek değer → (tip, metin). Tanınmayan tip hata verir (sessizce kaybolmasın)."""
+    if deger is None:
+        return 'None', ''
+    if isinstance(deger, bool):                      # bool da tam sayı sayılır → önce bakılır
+        return 'bool', str(deger)
+    if isinstance(deger, numbers.Integral):
+        return 'int', str(int(deger))
+    if isinstance(deger, numbers.Real):
+        return 'float', repr(float(deger))
+    if isinstance(deger, str):
+        return 'str', deger
+    if isinstance(deger, pd.Timestamp):
+        return 'Timestamp', deger.isoformat()
+    if isinstance(deger, dict) and not deger:
+        return 'sozluk', ''
+    if isinstance(deger, (list, tuple, set)):
+        elemanlar = sorted(deger) if isinstance(deger, set) else list(deger)
+        return type(deger).__name__, json.dumps(elemanlar)
+    raise TypeError(f"Tabloya çevrilemeyen değer tipi: {type(deger).__name__}")
+
+
+def _metinden_cevir(tip, metin):
+    """_metne_cevir'in tersi: (tip, metin) → değer"""
+    cevirici = {'None': lambda _: None, 'bool': lambda m: m == 'True', 'int': int, 'float': float,
+                'str': str, 'Timestamp': pd.Timestamp, 'sozluk': lambda _: {},
+                'list': json.loads, 'tuple': lambda m: tuple(json.loads(m)), 'set': lambda m: set(json.loads(m))}
+    return cevirici[tip](metin)
+
+
+def tablolara_cevir(ayin_gunleri, yardimci_gunler):
+    """Run sonucu → {'ozet', 'slotlar', 'vardiyalar', 'configler'} tabloları (DataFrame)."""
+    satirlar = {'ozet': [], 'slotlar': [], 'vardiyalar': []}
+    configler = []                                   # farklı config metinleri, config_no = sırası
+    sira = itertools.count()
+
+    def ekle(tablo, ortak, yol, tip, metin, **anahtarlar):
+        satirlar[tablo].append({'sira': next(sira), **ortak, 'alan': '/'.join(yol), **anahtarlar,
+                                'deger': metin, 'tip': tip})
+
+    def gez(sozluk, ortak, yol):
+        for anahtar, deger in sozluk.items():
+            alt_yol = yol + [anahtar]
+            # Run config'i: bir kez configler tablosuna, ozet'e yalnız numarası
+            if anahtar == '_config':
+                metin = repr(deger)
+                # Metin geri okununca aynı sözlük çıkmalı (sayı anahtarlar, demetler korunur)
+                if ast.literal_eval(metin) != deger:
+                    raise ValueError("Config metne tipleri korunarak çevrilemedi")
+                if metin not in configler:
+                    configler.append(metin)
+                ekle('ozet', ortak, alt_yol, 'config', str(configler.index(metin)))
+            # Vardiya anahtarlı alan (assignments, shift_coverage) → vardiyalar
+            elif anahtar in VARDIYA_ALANLARI and isinstance(deger, dict) and deger:
+                for vardiya, bilgi in deger.items():
+                    # shift_coverage: vardiyanın her bilgisi ayrı satır; assignments: tek değer
+                    if isinstance(bilgi, dict) and bilgi:
+                        for alt_alan, alt_deger in bilgi.items():
+                            ekle('vardiyalar', ortak, alt_yol, *_metne_cevir(alt_deger), vardiya=vardiya, alt_alan=alt_alan)
+                    else:
+                        ekle('vardiyalar', ortak, alt_yol, *_metne_cevir(bilgi), vardiya=vardiya, alt_alan='')
+            # Saat anahtarlı alan ('09:30': değer) → slotlar
+            elif isinstance(deger, dict) and deger and all(SAAT_ANAHTARI.match(str(slot)) for slot in deger):
+                for slot, slot_degeri in deger.items():
+                    ekle('slotlar', ortak, alt_yol, *_metne_cevir(slot_degeri), slot=slot)
+            # İç içe sözlük (mip_info, cozum, ...) → içine girilir
+            elif isinstance(deger, dict) and deger:
+                gez(deger, ortak, alt_yol)
+            # Tek değer (boş sözlük dahil) → ozet
+            else:
+                ekle('ozet', ortak, alt_yol, *_metne_cevir(deger))
+
+    for yardimci_gun, gunler in ((False, ayin_gunleri), (True, yardimci_gunler)):
+        for gun, kuyruklarin_sonucu in gunler.items():
+            for kuyruk, sonuc in kuyruklarin_sonucu.items():
+                gez(sonuc, {'gun': gun, 'kuyruk': kuyruk, 'yardimci_gun': yardimci_gun}, [])
+    tablolar = {ad: pd.DataFrame(liste) for ad, liste in satirlar.items()}
+    tablolar['configler'] = pd.DataFrame({'config_no': range(len(configler)), 'metin': configler})
+    return tablolar
+
+
+def sonuca_cevir(tablolar):
+    """tablolara_cevir'in tersi → (ayin_gunleri, yardimci_gunler), sıra ve tipler dahil aynen."""
+    configler = {int(no): ast.literal_eval(metin)
+                 for no, metin in zip(tablolar['configler']['config_no'], tablolar['configler']['metin'])}
+    satirlar = pd.concat([tablolar[ad].assign(tablo=ad) for ad in ('ozet', 'slotlar', 'vardiyalar')])
+    satirlar = satirlar.sort_values('sira', key=lambda kolon: kolon.astype(int))   # metin gelse de sayı sırası
+    ayin_gunleri, yardimci_gunler = {}, {}
+    for satir in satirlar.to_dict('records'):
+        gunler = yardimci_gunler if str(satir['yardimci_gun']) in ('True', '1') else ayin_gunleri
+        hedef = gunler.setdefault(satir['gun'], {}).setdefault(satir['kuyruk'], {})
+        *ust_alanlar, alan = satir['alan'].split('/')
+        for ust_alan in ust_alanlar:                  # 'mip_info/assignments' → mip_info sözlüğüne in
+            hedef = hedef.setdefault(ust_alan, {})
+        if satir['tip'] == 'config':
+            hedef[alan] = configler[int(satir['deger'])]
+            continue
+        deger = _metinden_cevir(satir['tip'], satir['deger'])
+        if satir['tablo'] == 'slotlar':
+            hedef.setdefault(alan, {})[satir['slot']] = deger
+        elif satir['tablo'] == 'vardiyalar':
+            vardiyalar = hedef.setdefault(alan, {})
+            # alt_alan boşsa vardiyanın değeri tek (assignments), doluysa bilgi sözlüğü (shift_coverage)
+            if isinstance(satir['alt_alan'], str) and satir['alt_alan']:
+                vardiyalar.setdefault(satir['vardiya'], {})[satir['alt_alan']] = deger
+            else:
+                vardiyalar[satir['vardiya']] = deger
+        else:
+            hedef[alan] = deger
+    return ayin_gunleri, yardimci_gunler

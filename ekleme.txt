@@ -1,14 +1,7 @@
-K1 kapsama
-K1C ertesi_gun
-K1B gunluk_rr_dengesi
-K2 en_az_kisi
-K2C sabit_kisi
-K2B vardiya_acma
-K3 kadro
-K3D devrik
-K3B takim_kapasitesi
-K4 outsource
-K5 oran_bandi
-K6 part_time
-K7 inhouse_outsource_dengesi
-K8 yayma
+"editor.unicodeHighlight.allowedLocales": {
+    "tr": true
+},
+"editor.unicodeHighlight.allowedCharacters": {
+    "ı": true,
+    "İ": true
+}

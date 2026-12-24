@@ -1,258 +1,268 @@
 # =============================================================================
-# FAZLA KADRO DAĞITIMI — MIP SONRASI YARDIMCILAR
+# MODEL-1 — BÜTÜN SİSTEM TEK KOMUTLA
 # =============================================================================
-# MIP her kuyruk için "en az kaç kişi yeter" planını bulur. Hafta içi inhouse
-# kadrosunun ve part-time hedefinin kalan kısmı MIP'ten SONRA bu fonksiyonlarla
-# vardiyalara dağıtılır (HaftalikModel.fazla_kadroyu_dagit).
+#   python main.py 2026 12
 #
-# Neden MIP'in içinde değil: kadronun tamamını MIP'e yerleştirtince 07:00 gibi
-# küçük maliyet farkları solver'ın kabul ettiği hata payının içinde kalıyor ve
-# model bu kararları rastgele veriyordu. "En az kişi + sonra dağıt" düzeni bu
-# sinyalleri temiz tutuyor.
+# AKIŞ
+#   1) veri.veriyi_cek            → çağrı tahmini, AHT, vardiya tabloları, önceki ayın planı
+#   2) ayarlari_hazirla           → config dosyası + bu run'ın değişiklikleri (aşağıda)
+#   3) AHT yükle + veri kontrolü  → eksik kolon / gün varsa durur
+#   4) önceki ay bilgileri        → devrik hafta + ayın 1'inin gece sarkanı
+#   5) kayit.kayit_karari         → o ay için kayıt var mı? Girdiler (tablolar + ayarlar) son
+#                                   versiyonla aynıysa model ÇALIŞMAZ, o versiyon gösterilir
+#   6) aylik_cozum.ayi_coz        → ay haftalara bölünür, her hafta çözülür, yeni versiyon olarak
+#                                   saklanır (kayıt yoksa v1, girdi değiştiyse v(N+1))
+#   7) rapor                      → ekrana özet + Excel
 #
-# İki yöntem:
-#   havuz_icinde_dagit         ('rr_first') : önce Erlang ihtiyacının altında kalan slotları kapat
-#   inhouse_hedefe_gore_dagit  ('kap_dengeli'): denge hedefi K'ya göre en işe yarayan vardiya
-#                                              (bugün dört kuyrukta da inhouse için bu)
+# CANLIYA GEÇERKEN DEĞİŞEBİLECEK YERLER (başka dosyaya dokunmak gerekmez)
+#   saklama.py      → sonuçların nereye yazılıp okunduğu (şimdi CSV tabloları, canlıda veri tabanı)
+#   log_ayarla      → model mesajlarının nereye yazıldığı (şimdi ekran + loglar/ klasörü)
+#   veri.py         → tabloların nereden çekildiği
+#
+# DOSYALAR — 14 dosyanın HEPSİ aynı klasörde olmalı (biri eksikse ImportError)
+#   01 main.py                                  bütün akış (bu dosya)
+#   02 config_unified_v3_12.py                  bütün ayarlar
+#   03 veri.py                                  veri çekme + kontrol
+#   04 aylik_cozum.py                           aylık akış (haftalara böl, çöz)
+#   05 kayit.py                                 kayıt kararı: girdi hash'i, versiyon
+#   06 saklama.py                               sonuçları yazma / okuma (CSV tabloları)
+#   07 rapor.py                                 ekrana özet + Excel
+#   08 weekly_pipeline_unified_v3_12.py         haftalık model
+#   09 vardiya.py                               ┐
+#   10 veri_hazirlama.py                        │ haftalık modelin
+#   11 ihtiyac.py                               │ yardımcı dosyaları
+#   12 fazla_dagitim.py                         │
+#   13 ozet.py                                  ┘
+#   14 forecast_monthly_run_unified_v3_12.ipynb hücre hücre çalıştırmak için notebook (yalnız geliştirme)
 # =============================================================================
 
-import logging                   # mesajları log'a yazmak için (print yerine)
+import copy                      # config kopyası
+import datetime as dt            # log dosyasının adındaki run zamanı
+import logging                   # model mesajları
+import os                        # log klasörü
+import sys                       # komut satırı argümanları
+
+import aylik_cozum
+import kayit
+import rapor
+import saklama
+import veri
+from config_unified_v3_12 import CONFIG_UNIFIED, kuyruklar
+from weekly_pipeline_unified_v3_12 import aht_tablosunu_yukle
+
 
 log = logging.getLogger(__name__)
 
 
-def havuz_icinde_dagit(dagitilacak_kisi, aday_vardiyalar, kapsama, slot_ihtiyaci, mevcut_atama,
-                       sahadaki_kisi, yontem='rr_first'):
-    """Bir kişi grubunu aday vardiyalara dağıtır.  Dönüş: {vardiya: eklenen kişi}
+def log_ayarla(yil, ay, ekran_seviyesi=logging.INFO):
+    """Model mesajları ekrana VE loglar/ klasöründe bu run'ın dosyasına yazılır.
 
-    dagitilacak_kisi : dağıtılacak kişi sayısı
-    aday_vardiyalar  : kişi eklenebilecek vardiyalar (aynı şirket tipi, aynı saat penceresi)
-    kapsama          : vardiyaların kapsadığı slotlar (vardiya_kapsamalari çıktısı)
-    slot_ihtiyaci    : {slot: ihtiyaç}
-    mevcut_atama     : {vardiya: şu anki kişi}; eşit bölmede az kişili vardiyadan başlamak için
-    sahadaki_kisi    : {slot: şu an sahadaki kişi}. Fonksiyon bunu GÜNCELLER (her eklenen kişi yazılır)
-    yontem           : 'rr_first' → önce ihtiyacın altında kalan slotları kapat, artanı eşit böl
-                       'esit'     → doğrudan eşit böl
-
-    'rr_first' adımları:
-      1) İhtiyacın altında kalan slotlardan en çoğunu kapsayan vardiyaya 1 kişi ekle;
-         açık slot kalmayana ya da kişi bitene kadar tekrarla.
-      2) Kişi kaldıysa adaylara eşit böl; artan kişiler en az kişili vardiyalardan başlayarak verilir.
+    Ekran: yalnız mesaj (canlıda ekran_seviyesi=logging.WARNING → yalnız uyarı ve hata).
+    Dosya: her zaman bilgi + uyarı + hata, başında saat ve seviye.
+    Canlıda kendi log sisteminize bağlamak için YALNIZ bu fonksiyonu değiştirin.
+    Dönüş: log dosyasının yolu.
     """
-    eklenen = {vardiya: 0 for vardiya in aday_vardiyalar}   # her aday vardiyaya eklenen kişi
-    kalan_kisi = int(dagitilacak_kisi)
-    # Aday yoksa ya da dağıtılacak kişi yoksa yapılacak bir şey yok
-    if not aday_vardiyalar or kalan_kisi <= 0:
-        return eklenen
-
-    # ---- 1) RR-FIRST: açığı en çok kapatan vardiyaya 1'er 1'er ekle ----
-    if yontem == 'rr_first':
-        # Adayların kapsadığı bütün slotlar (açık slot yalnız bunların içinde aranır)
-        aday_slotlar = set()
-        for vardiya in aday_vardiyalar:
-            aday_slotlar.update(kapsama[vardiya]['slots'])
-
-        def ihtiyacin_altindaki_slotlar():
-            """Şu an sahadaki kişinin ihtiyacın altında kaldığı slotlar"""
-            return {slot for slot in aday_slotlar
-                    if slot_ihtiyaci.get(slot, 0) - sahadaki_kisi.get(slot, 0) > 0}
-
-        acik_slotlar = ihtiyacin_altindaki_slotlar()
-        tur = 0                                        # sonsuz döngü güvenliği (en fazla 20.000 tur)
-        # Kişi ve açık slot kaldıkça her turda 1 kişi ekle
-        while kalan_kisi > 0 and acik_slotlar and tur < 20000:
-            tur += 1
-            # En çok açık slotu kapsayan vardiyayı bul (eşitlikte listede önce gelen)
-            en_iyi_vardiya, en_cok_acik_slot = None, 0
-            for vardiya in aday_vardiyalar:
-                kapsadigi_acik_slot = sum(1 for slot in kapsama[vardiya]['slots'] if slot in acik_slotlar)
-                if kapsadigi_acik_slot > en_cok_acik_slot:
-                    en_cok_acik_slot, en_iyi_vardiya = kapsadigi_acik_slot, vardiya
-            # Hiçbir aday açık slotu kapsamıyorsa bu adım biter
-            if en_iyi_vardiya is None or en_cok_acik_slot == 0:
-                break
-            # O vardiyaya 1 kişi ekle ve kişiyi kapsadığı slotlara yaz
-            eklenen[en_iyi_vardiya] += 1
-            kalan_kisi -= 1
-            for slot in kapsama[en_iyi_vardiya]['slots']:
-                sahadaki_kisi[slot] = sahadaki_kisi.get(slot, 0) + 1
-            acik_slotlar = ihtiyacin_altindaki_slotlar()
-
-    # ---- 2) KALAN: eşit böl, en az kişili vardiyadan başla ----
-    if kalan_kisi > 0:
-        # Her vardiyaya 'her_birine' kişi; artan 'artan' kişi sıradaki ilk vardiyalara 1'er
-        her_birine, artan = divmod(kalan_kisi, len(aday_vardiyalar))
-        # Sıra: şu anki kişisi en az olandan çoğa (eşitlikte vardiya adına göre)
-        sirali_vardiyalar = sorted(aday_vardiyalar,
-                                   key=lambda vardiya: (mevcut_atama.get(vardiya, 0) + eklenen[vardiya], vardiya))
-        for sira, vardiya in enumerate(sirali_vardiyalar):
-            eklenecek = her_birine + (1 if sira < artan else 0)
-            if eklenecek > 0:
-                eklenen[vardiya] += eklenecek
-                for slot in kapsama[vardiya]['slots']:
-                    sahadaki_kisi[slot] = sahadaki_kisi.get(slot, 0) + eklenecek
-    return eklenen
+    os.makedirs('loglar', exist_ok=True)
+    log_dosyasi = os.path.join('loglar', f"m1_{yil}_{ay:02d}_{dt.datetime.now():%Y%m%d_%H%M%S}.log")
+    ekran = logging.StreamHandler(sys.stdout)
+    ekran.setLevel(ekran_seviyesi)
+    ekran.setFormatter(logging.Formatter('%(message)s'))
+    dosya = logging.FileHandler(log_dosyasi, encoding='utf-8')
+    dosya.setLevel(logging.INFO)
+    dosya.setFormatter(logging.Formatter('%(asctime)s %(levelname)-7s %(message)s', '%Y-%m-%d %H:%M:%S'))
+    logging.basicConfig(level=logging.INFO, handlers=[ekran, dosya], force=True)
+    return log_dosyasi
 
 
-def pencere_paylari(dagitilacak_kisi, pencereler, pencere_adaylari):
-    """Dağıtılacak kişileri saat pencerelerine oranla böler.  Dönüş: {pencere adı: kişi}
+def ayarlari_hazirla():
+    """Config dosyasının kopyası + BU RUN'IN değişiklikleri. Dosyanın kendisi değişmez.
 
-    Pencereler config'te (surplus_windows), örn. sabah 0.2 · geç sabah 0.5 · akşam 0.3
-    Aday vardiyası olmayan pencere atlanır; oranlar kalan pencereler arasında yeniden ölçeklenir.
-    Küsuratlar en büyük küsurattan başlayarak tam kişiye tamamlanır.
-    Örnek: 10 kişi, oranlar 0.2 / 0.5 / 0.3 → 2 / 5 / 3
+    Okuma sırası: seçili mod bloğu > gün tipi > kuyruk > genel (config dosyasının başındaki açıklama).
+    Her değişiklik girdi hash'ini değiştirir → yeni versiyon.
     """
-    # Yalnız aday vardiyası olan pencereler pay alır
-    aktif_pencereler = [pencere for pencere in pencereler if pencere_adaylari.get(pencere['name'])]
-    oran_toplami = sum(pencere.get('ratio', 0) for pencere in aktif_pencereler)
-    if not aktif_pencereler or oran_toplami <= 0:
-        return {}
-    # Oranlar toplamı 1 olacak şekilde ölçeklenip ondalıklı paylar bulunur
-    ondalikli_pay = {pencere['name']: dagitilacak_kisi * (pencere.get('ratio', 0) / oran_toplami)
-                     for pencere in aktif_pencereler}
-    tam_pay = {ad: int(pay) for ad, pay in ondalikli_pay.items()}            # aşağı yuvarlanmış
-    yuvarlamadan_kalan = int(dagitilacak_kisi) - sum(tam_pay.values())       # dağıtılamayan kişi
-    # Küsuratı en büyük pencereden küçüğe doğru sırala; kalan kişiler bu sırayla 1'er verilir
-    kusurat_sirasi = sorted(((ad, ondalikli_pay[ad] - tam_pay[ad]) for ad in tam_pay),
-                            key=lambda ad_kusurat: ad_kusurat[1], reverse=True)
-    for sira in range(max(0, yuvarlamadan_kalan)):
-        tam_pay[kusurat_sirasi[sira % len(kusurat_sirasi)][0]] += 1
-    return tam_pay
+    config = copy.deepcopy(CONFIG_UNIFIED)
+
+    # ---- ÖLÇÜ MODU ----
+    # 'kap' → denge hedefi Kap ihtiyacı (saatte 15 çağrı) · 'erlang' → Erlang × (1 + erlang_buffer)
+    # config['kitle']['olcu'] = 'erlang'
+    # config['kitle']['erlang_modu']['erlang_buffer'] = 0.05      # 0 = saf Erlang
+
+    # ---- OPERASYON GİRİŞLERİ ----
+    # config['kitle']['part_time_count'] = 19
+    # config['kitle']['outsource']['kisi'] = {
+    #     'hafta_1': 345, 'hafta_2': 345, 'hafta_3': 340, 'hafta_4': 340, 'hafta_5': 340}
+    # config['kitle']['kadro_inhouse'] = {
+    #     'hafta_1': 412, 'hafta_2': 413, 'hafta_3': 414, 'hafta_4': 420, 'hafta_5': 428, 'default': 420}
+
+    # ---- SOLVER ----
+    # config['kitle']['gap_rel'] = 0.001
+    # config['genel']['time_limit'] = 900
+    return config
 
 
-def hedefe_gore_ekle(dagitilacak_kisi, aday_vardiyalar, mevcut_atama, kapsama, hedef, sahadaki_kisi,
-                     acilis_esigi):
-    """Kişileri aday vardiyalara "en çok işe yarayan" sırasıyla ekler.
+# Önceki ayın son akşamından ayın 1'ine sarkan OUTSOURCE gece vardiyaları.
+# df_onceki'de outsource yok → elle yazılır. Inhouse / PT YAZILMAZ (df_onceki'den otomatik gelir).
+# Yalnız gece yarısını aşan vardiyalar; satır: (başlangıç, bitiş, 'outsource', kişi)
+ELLE_GECE_VARDIYALARI = {
+    'kitle':    [],      # örn: ('19:00', '03:30', 'outsource', 14),
+    'kurumsal': [],
+    'gold':     [],
+    'yatirim':  [],
+}
 
-    İşe yararlık = vardiyanın kapsadığı slotlarda Σ hedef (K) ÷ Σ sahadaki kişi.
-    Oran büyükse vardiyanın saatleri kalabalığa göre daha çok iş istiyor demektir.
-    Her eklemeden sonra yeniden hesaplanır.
-      1) KAPALI vardiya (şu an 0 kişi) ancak en az eşik kadar kişi alabiliyorsa açılır;
-         kişi yettikçe en işe yarayan kapalı vardiya eşik kadar kişiyle açılır.
-      2) Kalan kişiler açık vardiyalara 1'er 1'er eklenir.
-    Kişi eşikten azsa ve açık aday yoksa yerleşemeyen kişiler geri döner.
 
-    mevcut_atama  : {vardiya: şu anki kişi}. Okunur, değiştirilmez
-    hedef         : {slot: hedef K}
-    sahadaki_kisi : {slot: sahadaki kişi}. GÜNCELLENİR
-    acilis_esigi  : vardiya → açılış için en az kişi (0/None ise 1)
-    Dönüş: ({vardiya: eklenen kişi}, yerleşemeyen kişi sayısı)
+def devrik_metni(devrik):
+    """Excel run kartı için: 'kitle: 2026-12-02..2026-12-05 ← 2026-11-30 (412 kişi); …' ya da 'yok'"""
+    if not devrik:
+        return 'yok'
+    return '; '.join(f"{kuyruk}: {bilgi['gunler'][0]}..{bilgi['gunler'][-1]} ← {bilgi['kaynak_gun']} "
+                     f"({sum(bilgi['vardiya'].values())} kişi)" for kuyruk, bilgi in devrik.items())
+
+
+AY_ADLARI = ['Ocak', 'Şubat', 'Mart', 'Nisan', 'Mayıs', 'Haziran',
+             'Temmuz', 'Ağustos', 'Eylül', 'Ekim', 'Kasım', 'Aralık']
+
+
+class RunHatasi(Exception):
+    """Kullanıcının düzeltebileceği hata (ör. ay 1-12 dışında). Mesajı ekranda olduğu gibi gösterilir."""
+
+
+def sure_dolan_haftalar(gunler, yil, ay):
+    """Solver'ın süre sınırına takıldığı haftalar → ekranda gösterilecek uyarı metinleri.
+
+    gunler: {gün: {kuyruk: kayıt}} (bu ayın + yardımcı günler). Her kaydın 'cozum' alanında solver
+    durumu var; bu yüzden kayıtlı bir versiyon yüklendiğinde de uyarılar yeniden bulunur.
     """
-    eklenen = {}
-    kalan_kisi = int(dagitilacak_kisi)
-    aday_vardiyalar = sorted(set(aday_vardiyalar))     # tekrarları at, eşitlikte hep aynı sırayı kullan
-    if kalan_kisi <= 0 or not aday_vardiyalar:
-        return eklenen, max(0, kalan_kisi)
-
-    def ise_yararlik(vardiya):
-        """Σ hedef ÷ Σ sahadaki kişi (vardiyanın slotlarında). Sahada kimse yoksa ve hedef varsa sonsuz."""
-        slotlar = kapsama[vardiya]['slots']
-        toplam_hedef = sum(hedef.get(slot, 0) for slot in slotlar)
-        toplam_sahadaki = sum(sahadaki_kisi.get(slot, 0) for slot in slotlar)
-        if toplam_sahadaki <= 0:
-            return float('inf') if toplam_hedef > 0 else 0.0
-        return toplam_hedef / toplam_sahadaki
-
-    def ekle(vardiya, kisi):
-        """Vardiyaya kişi ekle ve kişiyi kapsadığı slotlara yaz"""
-        eklenen[vardiya] = eklenen.get(vardiya, 0) + kisi
-        for slot in kapsama[vardiya]['slots']:
-            sahadaki_kisi[slot] = sahadaki_kisi.get(slot, 0) + kisi
-
-    def acik_mi(vardiya):
-        """Vardiyada en az 1 kişi var mı (önceden olan + şimdi eklenen)"""
-        return mevcut_atama.get(vardiya, 0) + eklenen.get(vardiya, 0) > 0
-
-    def esik(vardiya):
-        """Vardiyayı açmak için gereken en az kişi (en az 1)"""
-        return max(1, int(acilis_esigi(vardiya) or 0))
-
-    # ---- 1) kapalı vardiya aç (kalan kişi eşiğe yettiği sürece) ----
-    while True:
-        # Açılabilecek kapalı vardiyalar: şu an kapalı ve eşiği kadar kişi kalmış
-        acilabilecekler = [vardiya for vardiya in aday_vardiyalar
-                           if not acik_mi(vardiya) and kalan_kisi >= esik(vardiya)]
-        if not acilabilecekler:
-            break
-        # En işe yarayanı eşiği kadar kişiyle aç
-        secilen = max(acilabilecekler, key=ise_yararlik)
-        ekle(secilen, esik(secilen))
-        kalan_kisi -= esik(secilen)
-
-    # ---- 2) kalan kişiler → açık vardiyalara 1'er ----
-    acik_vardiyalar = [vardiya for vardiya in aday_vardiyalar if acik_mi(vardiya)]
-    while kalan_kisi > 0 and acik_vardiyalar:
-        ekle(max(acik_vardiyalar, key=ise_yararlik), 1)   # her seferinde o anki en işe yarayan
-        kalan_kisi -= 1
-    return eklenen, kalan_kisi
+    ayin_ilk_gunu = dt.date(yil, ay, 1)
+    haftalar = {}                                      # (kuyruk, haftanın ilk günü) → [tarih, ...]
+    for gun, gunun_kayitlari in sorted(gunler.items()):
+        tarih = dt.date.fromisoformat(gun)
+        # Modelin hafta bölümlemesi: Pazartesi başlar, ayın 1'inden önceye gitmez
+        haftanin_basi = max(tarih - dt.timedelta(days=tarih.weekday()), ayin_ilk_gunu)
+        for kuyruk, kuyrugun_kaydi in (gunun_kayitlari or {}).items():
+            cozum = (kuyrugun_kaydi or {}).get('cozum') or {}
+            # Süre sınırı: durum 'Optimal' değil ya da 'Optimal' ama sol_status 2 (CBC süre doldu)
+            if cozum and (cozum.get('durum') != 'Optimal' or cozum.get('sol_status') == 2):
+                haftalar.setdefault((kuyruk, haftanin_basi), []).append(tarih)
+    return [f"{kuyruk} {haftanin_gunleri[0]:%d.%m} - {haftanin_gunleri[-1]:%d.%m.%Y} haftasında en iyi çözüm "
+            f"süre içinde kanıtlanamadı; plan geçerli."
+            for (kuyruk, haftanin_basi), haftanin_gunleri in sorted(haftalar.items())]
 
 
-def inhouse_hedefe_gore_dagit(dagitilacak_kisi, pencereler, pencere_adaylari, uygun_vardiyalar,
-                              mip_atamasi, kapsama, hedef, sahadaki_kisi, acilis_esigi, verbose=False):
-    """Hafta içi inhouse fazlasını sırasıyla pencerelere, gruba ve açık vardiyalara dağıtır
-    (surplus_yontem = 'kap_dengeli' olan kuyruklarda).
+def calistir(yil, ay):
+    """Bütün akış. Hata FIRLATMAZ; her durumda aynı yapıda bir sonuç döndürür (ekran bunu gösterir):
 
-      1) Kişiler pencerelere oranla bölünür (pencere_paylari); her pencere içinde
-         hedefe_gore_ekle ile yerleştirilir.
-      2) Bir pencerede yerleşemeyen kişiler, aynı 'grup' adını taşıyan pencerelerin
-         bütün adaylarında yeniden denenir (ör. sabah 0.2 + geç sabah 0.5 aynı grup).
-         Grubu olmayan pencerenin artanı doğrudan 3. adıma gider.
-      3) Hâlâ kalan → bütün açık inhouse vardiyalardan en işe yarayana.
-
-    uygun_vardiyalar : fazla eklenebilecek bütün inhouse vardiyalar
-    mip_atamasi      : {vardiya: MIP'in koyduğu kişi} (hafta içi her gün aynı)
-    Dönüş: {vardiya: eklenen kişi}
+      'durum'      : 'tamam' | 'uyari' | 'hata'
+      'mesaj'      : ekranda gösterilecek metin
+      'run_id'     : log dosyasının adı; teknik ekip log'u bununla bulur
+      'versiyon'   : kaydın versiyonu (hata ise None)
+      'girdi_hash' : kaydın girdi hash'i (hata ise None); versiyonla birlikte kaydı tanımlar
+      'excel'      : Excel dosyasının yolu, versiyonun çıktı klasöründe (yazılamadıysa None)
+      'uyarilar'   : [metin, ...] (ör. süre sınırına takılan haftalar)
+      'plan', 'plan_ek' : bu ayın ve yardımcı günlerin sonucu (Python'dan çağıranlar için; hata ise None)
+    Hatanın ayrıntısı (traceback) log dosyasına yazılır. Hata olursa kayıt YAZILMAZ.
     """
-    toplam_eklenen = {}                                # vardiya → toplam eklenen kişi
-    guncel_atama = dict(mip_atamasi)                   # vardiya → şu anki kişi (ekledikçe artar)
+    # 0) log: ekrana + loglar/ klasörüne. run_id = log dosyasının adı
+    log_dosyasi = log_ayarla(yil, ay)
+    run_id = os.path.splitext(os.path.basename(log_dosyasi))[0]
+    log.info(f"log dosyası: {log_dosyasi}")
+    sonuc = {'durum': 'hata', 'mesaj': '', 'run_id': run_id, 'versiyon': None, 'girdi_hash': None,
+             'excel': None, 'uyarilar': [], 'plan': None, 'plan_ek': None}
+    kilit_alindi = False
+    try:
+        # Ay 1-12 dışındaysa (ör. yıl ve ay yer değiştirmiş) hiç başlanmaz
+        if not 1 <= ay <= 12:
+            raise RunHatasi(f"Ay 1 ile 12 arasında olmalı (verilen: {ay}). Önce yıl, sonra ay girilmeli.")
 
-    def yerlestir(kisi, aday_vardiyalar):
-        """Kişileri adaylara yerleştir, toplamları güncelle.  Dönüş: (eklenenler, yerleşemeyen)"""
-        eklenenler, yerlesemeyen = hedefe_gore_ekle(kisi, aday_vardiyalar, guncel_atama, kapsama, hedef,
-                                                    sahadaki_kisi, acilis_esigi)
-        for vardiya, eklenen_kisi in eklenenler.items():
-            toplam_eklenen[vardiya] = toplam_eklenen.get(vardiya, 0) + eklenen_kisi
-            guncel_atama[vardiya] = guncel_atama.get(vardiya, 0) + eklenen_kisi
-        return eklenenler, yerlesemeyen
+        # Ay kilidi: aynı ay için çalışan başka run varsa bu run başlamaz
+        kilidi_tutan = saklama.ay_kilidi_al(yil, ay, run_id)
+        if kilidi_tutan is not None:
+            raise RunHatasi(f"{AY_ADLARI[ay - 1]} {yil} için şu an başka bir run çalışıyor "
+                            f"(onun run_id'si: {kilidi_tutan}). Bitince tekrar başlatın.")
+        kilit_alindi = True
 
-    def yazdir(eklenenler):
-        """Ekrana basmak için: {vardiya: kişi} → '08:00+3, 15:00+2'"""
-        return ', '.join(f"{kapsama[vardiya]['start']}+{kisi}" for vardiya, kisi in sorted(eklenenler.items()))
+        # 1) veri
+        df_forecast, df_aht, vardiya_tablolari, df_onceki = veri.veriyi_cek(yil, ay)
 
-    grubun_artani = {}                                 # grup adı → yerleşemeyen kişi
-    genel_artan = 0                                    # grubu olmayan pencerelerin yerleşemeyeni
-    # 1) Her pencere kendi payını kendi adaylarına yerleştirir
-    for pencere_adi, pay in pencere_paylari(dagitilacak_kisi, pencereler, pencere_adaylari).items():
-        if pay <= 0:
-            continue
-        eklenenler, yerlesemeyen = yerlestir(pay, pencere_adaylari[pencere_adi])
-        grup = next((pencere.get('grup') for pencere in pencereler if pencere['name'] == pencere_adi), None)
-        if verbose:
-            log.info(f"     inhouse [{pencere_adi}] pay {pay}: {yazdir(eklenenler) or '-'}"
-                     + (f"  → artan {yerlesemeyen} ({'grup ' + grup if grup else 'açık vardiyalar'})"
-                        if yerlesemeyen else ''))
-        # Yerleşemeyen kişiler: penceresi bir gruptaysa o gruba, değilse genel artana
-        if yerlesemeyen and grup:
-            grubun_artani[grup] = grubun_artani.get(grup, 0) + yerlesemeyen
+        # 2) ayarlar
+        config = ayarlari_hazirla()
+        kuyruk_listesi = tuple(kuyruklar(config))
+
+        # 3) AHT yükle (alt kuyruk AHT tabloları config'e girer) + veri kontrolü
+        config['genel']['sub_queues'] = aht_tablosunu_yukle(df_aht, config=config)
+        veri.veriyi_kontrol_et(df_forecast, vardiya_tablolari, df_onceki, config, yil, ay)
+
+        # 4) önceki ayın devrik haftası + ayın 1'inin gece sarkanı
+        devrik, gece_vardiyalari, onceki_ay_son_gun = aylik_cozum.onceki_ay_bilgileri(
+            df_onceki, yil, ay, config, elle_gece_vardiyalari=ELLE_GECE_VARDIYALARI)
+
+        # 5) kayıt kararı: bu ay için kayıt var mı, girdiler herhangi bir versiyonla aynı mı?
+        #    girdiler = modelin kullandığı veri; çözülürse versiyonla birlikte saklanır
+        girdi_hash, girdi_hashleri, girdiler = kayit.girdi_hash_hesapla(config, yil, ay, df_forecast, df_aht,
+                                                                        vardiya_tablolari, devrik, gece_vardiyalari)
+        karar = kayit.kayit_karari(yil, ay, girdi_hash, girdi_hashleri)
+        log.info(karar['mesaj'])
+
+        # 6) girdiler aynıysa kayıtlı çıktıyı yükle; yoksa / değiştiyse çöz ve yeni versiyon olarak sakla
+        if karar['karar'] == 'ayni':
+            kayitli = kayit.sonucu_yukle(yil, ay, karar)
         else:
-            genel_artan += yerlesemeyen
+            cozulen = aylik_cozum.ayi_coz(yil, ay, df_forecast, vardiya_tablolari, config=config,
+                                          kuyruk_listesi=kuyruk_listesi, onceki_ay_son_gun=onceki_ay_son_gun,
+                                          verbose=True, devrik=devrik)
+            kayitli = kayit.sonucu_kaydet(cozulen, yil, ay, karar, girdi_hashleri, girdiler, run_id)
+        ayin_sonucu, yardimci_gunler = kayitli
+        sonuc.update(versiyon=karar['versiyon'], girdi_hash=karar['girdi_hash'], plan=ayin_sonucu, plan_ek=yardimci_gunler,
+                     uyarilar=sure_dolan_haftalar({**ayin_sonucu, **yardimci_gunler}, yil, ay))
 
-    # 2) Grubun artanı, gruptaki BÜTÜN pencerelerin adaylarında yeniden denenir
-    for grup, artan in grubun_artani.items():
-        grubun_adaylari = [vardiya for pencere in pencereler if pencere.get('grup') == grup
-                           for vardiya in pencere_adaylari.get(pencere['name'], [])]
-        eklenenler, yerlesemeyen = yerlestir(artan, grubun_adaylari)
-        if verbose:
-            log.info(f"     inhouse [grup {grup}] artan {artan}: {yazdir(eklenenler) or '-'}"
-                     + (f"  → artan {yerlesemeyen} (açık vardiyalar)" if yerlesemeyen else ''))
-        genel_artan += yerlesemeyen
+        # 7) rapor: her kuyruk ekrana, sonra Excel (yardımcı günler Excel'de görünür, ana kayıtta ayrı).
+        #    Plan bu noktada kaydedildi; rapor yazılamazsa run hata sayılmaz, uyarı olur.
+        try:
+            for kuyruk in kuyruk_listesi:
+                rapor.ekrana_yazdir(kuyruk, ayin_sonucu, yil, ay)
+            excel_dosyasi = kayit.excel_adi(yil, ay, karar)
+            rapor.excel_yaz({**ayin_sonucu, **yardimci_gunler}, yil, ay, config, kuyruk_listesi=kuyruk_listesi,
+                            dosya_adi=excel_dosyasi, df_forecast=df_forecast,
+                            run_bilgisi={'pickle': f"v{karar['versiyon']} · girdi hash'i {karar['girdi_hash']}",
+                                         'tahmin_buffer': aylik_cozum.tahmin_tamponu_metni(config),
+                                         'onceki_ay_son_gun': onceki_ay_son_gun is not None,
+                                         'devrik': devrik_metni(devrik)})
+            sonuc['excel'] = excel_dosyasi
+        except Exception:
+            log.exception("⚠ Rapor (ekran özeti / Excel) yazılamadı; plan kaydedildi")
+            sonuc['uyarilar'].append(f"Excel yazılamadı; plan kaydedildi. run_id: {run_id}.")
 
-    # 3) Hâlâ kalan varsa bütün açık inhouse vardiyalarda denenir
-    if genel_artan > 0:
-        acik_vardiyalar = [vardiya for vardiya in uygun_vardiyalar if guncel_atama.get(vardiya, 0) > 0]
-        eklenenler, yerlesemeyen = yerlestir(genel_artan, acik_vardiyalar)
-        if verbose:
-            log.info(f"     inhouse [açık vardiyalar] artan {genel_artan}: {yazdir(eklenenler) or '-'}")
-        if yerlesemeyen > 0:
-            log.warning(f"  ⚠ inhouse fazlasının {yerlesemeyen} kişisi yerleşemedi (açık inhouse vardiya yok)")
-    return toplam_eklenen
+        # Sonuç: uyarı varsa 'uyari', yoksa 'tamam'
+        sonuc['durum'] = 'uyari' if sonuc['uyarilar'] else 'tamam'
+        sonuc['mesaj'] = (f"{AY_ADLARI[ay - 1]} {yil} planı hazır (v{karar['versiyon']})."
+                          + (" Girdiler değişmediği için kayıtlı plan gösteriliyor." if karar['karar'] == 'ayni' else '')
+                          + (f" {len(sonuc['uyarilar'])} uyarı var." if sonuc['uyarilar'] else ''))
+        for uyari in sonuc['uyarilar']:
+            log.warning(f"⚠ {uyari}")
+    except RunHatasi as hata:
+        # Kullanıcının düzeltebileceği hata: mesaj olduğu gibi
+        log.error(f"✗ Run başlamadı: {hata}")
+        sonuc['mesaj'] = f"{hata} run_id: {run_id}."
+    except RuntimeError as hata:
+        # Modelin bilinen durdurmaları (VERİ KONTROLÜ, çözülemeyen hafta): mesajı Türkçe, gösterilir
+        log.exception(f"✗ Run hatayla durdu: {hata}")
+        sonuc['mesaj'] = f"{hata}\nrun_id: {run_id}. Teknik ekibe iletin."
+    except Exception as hata:
+        # Beklenmeyen hata: ayrıntı (traceback) yalnız log'da, ekrana genel mesaj
+        log.exception(f"✗ Beklenmeyen hata: {hata!r}")
+        sonuc['mesaj'] = f"Beklenmeyen bir hata oluştu. run_id: {run_id}. Bu kodu teknik ekibe iletin."
+    finally:
+        # Kilit yalnız bu run aldıysa kaldırılır (hata olsa da)
+        if kilit_alindi:
+            saklama.ay_kilidini_birak(yil, ay)
+    log.info(f"RUN SONUCU: {sonuc['durum']} · {sonuc['mesaj']}")
+    return sonuc
+
+
+if __name__ == '__main__':
+    # Yıl ve ay sayı olmalı; değilse kullanım yazılır
+    if len(sys.argv) != 3 or not all(arguman.isdigit() for arguman in sys.argv[1:]):
+        sys.exit("kullanım: python main.py <yıl> <ay>   (ör. python main.py 2026 12)")
+    sonuc = calistir(int(sys.argv[1]), int(sys.argv[2]))
+    # Çıkış kodu: tamam / uyarı → 0, hata → 1 (çağıran sistem bununla anlar)
+    sys.exit(1 if sonuc['durum'] == 'hata' else 0)

@@ -1,77 +1,78 @@
 # =============================================================================
 # KAYIT — bir ayın çözümü daha önce yapıldı mı, girdiler aynı mı?
 # =============================================================================
-# Girdi izini hesaplar ve modelin çalışıp çalışmayacağına karar verir. Sonucun NEREYE
+# Girdi hash'ini hesaplar ve modelin çalışıp çalışmayacağına karar verir. Sonucun NEREYE
 # yazıldığını bilmez: yazma / okuma saklama.py'de (canlıda değişecek tek dosya o).
 #
 # KARAR (kayit_karari)
-#   o ay için kayıt yok                       → 'yeni'     model çalışır, yeni versiyon saklanır
-#   HERHANGİ bir versiyonun girdi izi aynı    → 'ayni'     model ÇALIŞMAZ, o versiyon gösterilir
-#   hiçbir versiyonun izi aynı değil          → 'degisti'  model çalışır, yeni versiyon saklanır
+#   o ay için kayıt yok                         → 'yeni'     model çalışır, yeni versiyon saklanır
+#   HERHANGİ bir versiyonun girdi hash'i aynı   → 'ayni'     model ÇALIŞMAZ, o versiyon gösterilir
+#   hiçbir versiyonun girdi hash'i aynı değil   → 'degisti'  model çalışır, yeni versiyon saklanır
 #   Yeni versiyon numarası = o ay şimdiye kadar verilmiş en büyük numara + 1 (silinen numara
 #   tekrar verilmez, saklama.yeni_versiyon_no).
 #
-# GİRDİ İZİ = yalnız MODELİN KULLANDIĞI veri:
+# GİRDİ HASH'İ = yalnız MODELİN KULLANDIĞI verinin özeti:
 #   tahmin  → tarih kolonları + kuyruk ve alt kuyruk çağrı kolonları, ayın 1'i … son haftanın
 #             Pazar'ı + 1 gün (ertesi gün bakışı) arasındaki satırlar
 #   AHT     → yalnız config kuyruklarının (actual_name) satırları
 #   vardiya tabloları (vardiya kolonları + available_days) · config'in her bölümü
 #   önceki aydan yalnız modelin kullandığı: devrik hafta + ayın 1'ine gece sarkanı
-#   Model KODU ize girmez (canlıda kod sabit).
-#   Bu veri (girdiler) versiyonla birlikte SAKLANIR: girdi_izi onu da döndürür, sonucu_kaydet
-#   saklama.kaydi_yaz'a verir (girdi_tahmin.csv, girdi_aht.csv, ...). İz saklanan verinin aynısından hesaplanır.
+#   Her girdinin ayrı hash'i (girdi_hashleri) de tutulur: değişince HANGİ girdinin değiştiği söylenir.
+#   Model KODU hash'e girmez (canlıda kod sabit).
+#   Bu veri (girdiler) versiyonla birlikte SAKLANIR: girdi_hash_hesapla onu da döndürür, sonucu_kaydet
+#   saklama.kaydi_yaz'a verir (girdi_tahmin.csv, girdi_aht.csv, ...). Hash saklanan verinin aynısından hesaplanır.
 # =============================================================================
 
-import hashlib                   # kısa iz kodu üretmek için
+import hashlib                   # kısa hash üretmek için
 import os                        # Excel yolunu kurmak için
-import datetime as dt            # tahmin izinin gün aralığı için
+import datetime as dt            # tahminin kullanılan gün aralığı için
 import pandas as pd              # tahmin tablosunun gün kolonunu okumak için
 
 import saklama
 from aylik_cozum import ayin_haftalari
 
 
-# İz parçalarının ekranda görünen Türkçe adları (değişeni göstermek için)
-PARCA_ADLARI = {'tahmin': 'çağrı tahmini', 'aht': 'AHT', 'vardiya': 'vardiya tabloları',
+# Girdilerin ekranda görünen Türkçe adları (değişen girdiyi göstermek için)
+GIRDI_ADLARI = {'tahmin': 'çağrı tahmini', 'aht': 'AHT', 'vardiya': 'vardiya tabloları',
                 'devrik_hafta': 'devrik hafta', 'gece_sarkani': 'gece sarkanı'}
 
 
 # =============================================================================
-# İZ ÜRETME
+# HASH ÜRETME
 # =============================================================================
 
-def ayar_izi(deger):
+def sirali_metin(deger):
     """Sözlük / liste / demeti anahtar tipinden bağımsız, sıralı ve kararlı bir metne çevirir.
 
-    Aynı ayarlar her zaman aynı metni verir → girdi izi de aynı olur.
+    Aynı değer her zaman aynı metni verir → hash'i de aynı olur.
     """
     if isinstance(deger, dict):
         # Anahtarlar metin olarak sıralanır (sayı ve metin anahtarlar karışık olabilir)
-        return "{" + ",".join(f"{anahtar!s}:{ayar_izi(icerik)}"
+        return "{" + ",".join(f"{anahtar!s}:{sirali_metin(icerik)}"
                               for anahtar, icerik in sorted(deger.items(), key=lambda cift: str(cift[0]))) + "}"
     if isinstance(deger, (list, tuple, set)):
-        elemanlar = [ayar_izi(eleman) for eleman in deger]
+        elemanlar = [sirali_metin(eleman) for eleman in deger]
         # Kümenin sırası belli değil → sıralanır; liste ve demetin sırası korunur
         return "[" + ",".join(sorted(elemanlar) if isinstance(deger, set) else elemanlar) + "]"
     return repr(deger)
 
 
-def kisa_iz(metin):
-    """Metnin 10 karakterlik özeti"""
+def kisa_hash(metin):
+    """Metnin 10 karakterlik hash'i (md5'in ilk 10 karakteri)"""
     return hashlib.md5(metin.encode()).hexdigest()[:10]
 
 
-def tablo_izi(tablo, kolonlar):
-    """Tablonun YALNIZ verilen kolonlarının içerik izi. Satır sırasından bağımsız.
+def tablo_hash(tablo, kolonlar):
+    """Tablonun YALNIZ verilen kolonlarının içerik hash'i. Satır sırasından bağımsız.
 
-    Modelin okumadığı kolon değişirse iz değişmez (boşuna yeniden çalışmasın).
+    Modelin okumadığı kolon değişirse hash değişmez (boşuna yeniden çalışmasın).
     Sayılar 6 basamağa yuvarlanır (42.7 ile 42.70000001 aynı sayılır). Tablo yoksa 'yok'.
     """
     if tablo is None:
         return 'yok'
     kullanilan_kolonlar = [kolon for kolon in kolonlar if kolon in tablo.columns]
     satirlar = tablo[kullanilan_kolonlar].to_csv(index=False, float_format='%.6f').splitlines()
-    return kisa_iz("\n".join(sorted(satirlar)))      # sıralı satırlar → satır sırası önemsiz
+    return kisa_hash("\n".join(sorted(satirlar)))      # sıralı satırlar → satır sırası önemsiz
 
 
 def tahmin_kolonlari(config, df_forecast):
@@ -105,14 +106,14 @@ def tahminin_kullanilan_gunleri(config, df_forecast, yil, ay):
     return df_forecast[(gunler >= ilk_gun) & (gunler <= son_gun)]
 
 
-def girdi_izi(config, yil, ay, df_forecast, df_aht, vardiya_tablolari, devrik, gece_vardiyalari):
-    """Bir koşunun, modelin KULLANDIĞI bütün girdilerinin izi. Dönüş: (iz, parçalar, girdiler)
+def girdi_hash_hesapla(config, yil, ay, df_forecast, df_aht, vardiya_tablolari, devrik, gece_vardiyalari):
+    """Bir run'ın, modelin KULLANDIĞI bütün girdilerinin hash'i. Dönüş: (girdi_hash, girdi_hashleri, girdiler)
 
-    girdiler = modelin kullandığı veri (aşağıda 1. adım). Versiyonla birlikte saklanır
-               (saklama.kaydi_yaz → girdi_*.csv). İz BU veriden hesaplanır: saklanan girdi ile iz hep tutarlı.
-    parçalar = {parça adı: kısa iz}, her girdinin ayrı izi; değişince hangisinin değiştiği söylenir.
-    iz       = parçaların birleşiminden tek kısa iz; "girdiler aynı mı" kararı buna bakar.
-    Önceki ay tablosu ize ve kayda girmez: ondan modelin kullandığı devrik hafta ve gece sarkanı girer.
+    girdiler       = modelin kullandığı veri (aşağıda 1. adım). Versiyonla birlikte saklanır
+                     (saklama.kaydi_yaz → girdi_*.csv). Hash BU veriden hesaplanır: saklanan girdi ile hash hep tutarlı.
+    girdi_hashleri = {girdi adı: kısa hash}, her girdinin ayrı hash'i; değişince hangisinin değiştiği söylenir.
+    girdi_hash     = girdi_hashleri'nin birleşiminden tek kısa hash; "girdiler aynı mı" kararı buna bakar.
+    Önceki ay tablosu hash'e ve kayda girmez: ondan modelin kullandığı devrik hafta ve gece sarkanı girer.
     """
     # 1) Modelin kullandığı veri (kayda bu girer)
     tahmin = None
@@ -133,83 +134,85 @@ def girdi_izi(config, yil, ay, df_forecast, df_aht, vardiya_tablolari, devrik, g
                for kuyruk, tablo in vardiya_tablolari.items()}
     girdiler = {'tahmin': tahmin, 'aht': aht, 'vardiya': vardiya, 'devrik': devrik, 'gece': gece_vardiyalari}
 
-    # 2) Her girdinin izi (parçalar) — 1. adımdaki verinin aynısından
-    parcalar = {
-        'tahmin': tablo_izi(tahmin, list(tahmin.columns) if tahmin is not None else []),
-        'aht': tablo_izi(aht, list(aht.columns) if aht is not None else []),
-        'vardiya': kisa_iz("|".join(f"{kuyruk}:{tablo_izi(tablo, list(tablo.columns))}"
-                                    for kuyruk, tablo in sorted(vardiya.items()))),
-        'devrik_hafta': kisa_iz(ayar_izi(devrik or {})),
-        'gece_sarkani': kisa_iz(ayar_izi(gece_vardiyalari)),
+    # 2) Her girdinin hash'i — 1. adımdaki verinin aynısından
+    girdi_hashleri = {
+        'tahmin': tablo_hash(tahmin, list(tahmin.columns) if tahmin is not None else []),
+        'aht': tablo_hash(aht, list(aht.columns) if aht is not None else []),
+        'vardiya': kisa_hash("|".join(f"{kuyruk}:{tablo_hash(tablo, list(tablo.columns))}"
+                                      for kuyruk, tablo in sorted(vardiya.items()))),
+        'devrik_hafta': kisa_hash(sirali_metin(devrik or {})),
+        'gece_sarkani': kisa_hash(sirali_metin(gece_vardiyalari)),
     }
-    # Config her bölümüyle ayrı parça: 'ayar:kitle' değiştiyse kitle ayarı değişmiştir.
-    # 'sub_queues' (AHT'den doldurulur) hariç: AHT zaten kendi parçasında.
-    for bolum, ayarlar in config.items():
+    # Config her bölümüyle ayrı girdi: 'config:kitle' değiştiyse kitle config'i değişmiştir.
+    # 'sub_queues' (AHT'den doldurulur) hariç: AHT zaten kendi hash'inde.
+    for bolum, bolum_config in config.items():
         if bolum == 'genel':
-            ayarlar = {anahtar: deger for anahtar, deger in ayarlar.items() if anahtar != 'sub_queues'}
-        parcalar[f"ayar:{bolum}"] = kisa_iz(ayar_izi(ayarlar))
+            bolum_config = {anahtar: deger for anahtar, deger in bolum_config.items() if anahtar != 'sub_queues'}
+        girdi_hashleri[f"config:{bolum}"] = kisa_hash(sirali_metin(bolum_config))
 
-    # 3) Tek iz: parçaların birleşimi
-    iz = kisa_iz("|".join(f"{ad}={parcalar[ad]}" for ad in sorted(parcalar)))
-    return iz, parcalar, girdiler
+    # 3) Tek hash: her girdinin hash'i, adıyla birlikte, ad sırasıyla birleştirilir
+    girdi_hash = kisa_hash("|".join(f"{ad}={girdi_hashleri[ad]}" for ad in sorted(girdi_hashleri)))
+    return girdi_hash, girdi_hashleri, girdiler
 
 
 # =============================================================================
 # KARAR
 # =============================================================================
 
-def kayit_karari(yil, ay, iz, parcalar):
+def kayit_karari(yil, ay, girdi_hash, girdi_hashleri):
     """Bu ay için model çalışsın mı, çalışmasın mı?
 
-    Dönüş: {'karar': 'yeni' | 'ayni' | 'degisti', 'versiyon': N, 'iz': girdi izi, 'mesaj': ekran metni}
+    Dönüş: {'karar': 'yeni' | 'ayni' | 'degisti', 'versiyon': N, 'girdi_hash': girdi hash'i, 'mesaj': ekran metni}
     'ayni' → N bu girdilerle çalışmış kayıtlı versiyon, okunacak (son versiyon olmayabilir).
     'yeni' / 'degisti' → N yeni versiyon (daha önce hiç verilmemiş numara), model çalışacak.
     """
     ay_metni = f"{yil}-{ay:02d}"
     versiyonlar = saklama.versiyonlari_getir(yil, ay)
-    # Bu ay için hiç kayıt yok → ilk koşu
+    # Bu ay için hiç kayıt yok → ilk run
     if not versiyonlar:
         yeni_versiyon = saklama.yeni_versiyon_no(yil, ay)
-        return {'karar': 'yeni', 'versiyon': yeni_versiyon, 'iz': iz,
+        return {'karar': 'yeni', 'versiyon': yeni_versiyon, 'girdi_hash': girdi_hash,
                 'mesaj': f"▶ {ay_metni}: kayıt yok → model çalışacak (v{yeni_versiyon})"}
     son_kayit = versiyonlar[-1]
     son_versiyon = son_kayit['versiyon']
-    ayni_izliler = [kayit for kayit in versiyonlar if kayit['iz'] == iz]
+    ayni_hashliler = [kayit for kayit in versiyonlar if kayit['girdi_hash'] == girdi_hash]
     # Bu girdilerle daha önce çalışılmış (hangi versiyon olursa olsun) → modeli tekrar çalıştırma, en yenisini göster
-    if ayni_izliler:
-        bulunan = ayni_izliler[-1]['versiyon']
+    if ayni_hashliler:
+        bulunan = ayni_hashliler[-1]['versiyon']
         son_notu = f" (son versiyon v{son_versiyon})" if bulunan != son_versiyon else ""
-        return {'karar': 'ayni', 'versiyon': bulunan, 'iz': iz,
+        return {'karar': 'ayni', 'versiyon': bulunan, 'girdi_hash': girdi_hash,
                 'mesaj': f"▶ {ay_metni}: girdiler v{bulunan} ile aynı → model çalışmayacak, "
                          f"v{bulunan} gösteriliyor{son_notu}"}
-    # Girdiler yeni → yeni versiyon; eski versiyonlar silinmez, değişen parçalar son versiyona göre
+    # Girdiler yeni → yeni versiyon; eski versiyonlar silinmez, değişen girdiler son versiyona göre
     yeni_versiyon = saklama.yeni_versiyon_no(yil, ay)
-    degisenler = degisen_girdiler(son_kayit['parcalar'], parcalar)
-    degisen_metni = ', '.join(degisenler) if degisenler is not None else 'bilinmiyor (iz parçaları yok)'
-    return {'karar': 'degisti', 'versiyon': yeni_versiyon, 'iz': iz,
+    degisenler = degisen_girdiler(son_kayit['girdi_hashleri'], girdi_hashleri)
+    degisen_metni = ', '.join(degisenler) if degisenler is not None else "bilinmiyor (girdi hash'leri yok)"
+    return {'karar': 'degisti', 'versiyon': yeni_versiyon, 'girdi_hash': girdi_hash,
             'mesaj': f"▶ {ay_metni}: girdiler v{son_versiyon}'den farklı [{degisen_metni}] "
                      f"→ model çalışacak (v{yeni_versiyon})"}
 
 
-def degisen_girdiler(eski_parcalar, parcalar):
-    """Kayıtlı versiyonla karşılaştırıp değişen parçaların adları. Eski parçalar yoksa None (bilinmiyor)"""
-    if eski_parcalar is None:
+def degisen_girdiler(eski_girdi_hashleri, girdi_hashleri):
+    """Kayıtlı versiyonla karşılaştırıp hash'i değişen girdilerin adları. Eski hash'ler yoksa None (bilinmiyor)"""
+    if eski_girdi_hashleri is None:
         return None
-    degisenler = [ad for ad in sorted(set(parcalar) | set(eski_parcalar)) if parcalar.get(ad) != eski_parcalar.get(ad)]
-    # 'ayar:kitle' → 'kitle ayarları', diğerleri Türkçe adıyla
-    return [f"{ad[5:]} ayarları" if ad.startswith('ayar:') else PARCA_ADLARI.get(ad, ad) for ad in degisenler]
+    degisenler = [ad for ad in sorted(set(girdi_hashleri) | set(eski_girdi_hashleri))
+                  if girdi_hashleri.get(ad) != eski_girdi_hashleri.get(ad)]
+    # 'config:kitle' → "kitle config'i", diğerleri Türkçe adıyla
+    return [f"{ad.split(':', 1)[1]} config'i" if ad.startswith('config:') else GIRDI_ADLARI.get(ad, ad)
+            for ad in degisenler]
 
 
 # =============================================================================
 # KAYDET / YÜKLE  (nereye yazılacağı saklama.py'de)
 # =============================================================================
 
-def sonucu_kaydet(sonuc, yil, ay, karar, parcalar, girdiler, kosu_kodu):
+def sonucu_kaydet(sonuc, yil, ay, karar, girdi_hashleri, girdiler, run_id):
     """Sonucu bu ayın günleri ve sonraki ayın yardımcı günleri diye ayırıp, girdilerle birlikte
     yeni versiyon olarak saklar (nereye ve nasıl: saklama.kaydi_yaz).
 
-    girdiler  : girdi_izi'nin verdiği, modelin kullandığı veri
-    kosu_kodu : log dosyasının adı ('m1_2026_12_20261222_153012'); versiyon satırına ve klasör adına girer
+    girdiler : girdi_hash_hesapla'nın verdiği, modelin kullandığı veri
+    run_id   : log dosyasının adı ('m1_2026_12_20261222_153012'); versiyon satırına ve klasör adına girer
 
     Model-2 ana kayıttaki her günü plan günü sayar; yardımcı günler o yüzden ayrı.
     Dönüş: (bu ayın sonucu, yardımcı günlerin sonucu)
@@ -217,8 +220,8 @@ def sonucu_kaydet(sonuc, yil, ay, karar, parcalar, girdiler, kosu_kodu):
     ay_metni = f"{yil}-{ay:02d}"
     yardimci_gunler = {gun: deger for gun, deger in sonuc.items() if not gun.startswith(ay_metni)}
     ayin_gunleri = {gun: deger for gun, deger in sonuc.items() if gun.startswith(ay_metni)}
-    saklama.kaydi_yaz(yil, ay, karar['versiyon'], karar['iz'], parcalar, ayin_gunleri, yardimci_gunler,
-                      girdiler, kosu_kodu)
+    saklama.kaydi_yaz(yil, ay, karar['versiyon'], karar['girdi_hash'], girdi_hashleri, ayin_gunleri, yardimci_gunler,
+                      girdiler, run_id)
     return ayin_gunleri, yardimci_gunler
 
 
@@ -228,7 +231,7 @@ def sonucu_yukle(yil, ay, karar):
 
 
 def excel_adi(yil, ay, karar):
-    """Excel'in yolu: versiyonun klasöründe vardiya_plani_<yıl>_<ay>_v<N>_<girdi izi>.xlsx.
+    """Excel'in yolu: versiyonun klasöründe vardiya_plani_<yıl>_<ay>_v<N>_<girdi hash'i>.xlsx.
     Kayıttan SONRA çağrılır (klasör kayıtla açılır)."""
-    dosya_adi = f"vardiya_plani_{yil}_{ay:02d}_v{karar['versiyon']}_{karar['iz']}.xlsx"
+    dosya_adi = f"vardiya_plani_{yil}_{ay:02d}_v{karar['versiyon']}_{karar['girdi_hash']}.xlsx"
     return os.path.join(saklama.kayit_klasoru(yil, ay, karar['versiyon']), dosya_adi)
